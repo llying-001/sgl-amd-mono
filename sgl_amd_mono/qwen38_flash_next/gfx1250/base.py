@@ -168,6 +168,26 @@ def sigmoid(v):
     return hw_rcp(fx.Float32(1.0) + hw_exp(-v))
 
 
+def _cta_index(block):
+    """The CTA index that placement counts with: workgroup ``block`` with ``% 8`` = the
+    XCD as ``layout.DIE_XCDS`` numbers them. A launch deals its workgroups to the XCDs in
+    turn, but the XCD that gets the first one differs from launch to launch, so the XCD
+    is read from the hardware: message RTN_GET_SE_HW_ID, bits 19:16 = the XCC id. XCCs
+    0..3 and 4..7 are the two dies. Every workgroup of a launch is shifted alike, so this
+    permutes the CTAs; it decides where a task runs, never a result."""
+    hw = fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [],
+            "s_sendmsg_rtn_b32 $0, 0x87\n\ts_wait_kmcnt 0x0",
+            "=s",
+            has_side_effects=True,
+        )
+    )
+    xcd = (((hw >> 16) & 15) + LY.XCC0_XCD) & (LY.XCDS - 1)
+    return (block & ~(LY.XCDS - 1)) | xcd
+
+
 class Opaque:
     """A build-time object that traced control flow may carry. FlyDSL passes every
     object a traced ``if`` / ``while`` body calls a method on through the region as
@@ -243,7 +263,7 @@ class Ctx(Opaque):
         self.v4i = fx.Vector.make_type(4, fx.Int32)
         self.v8f = fx.Vector.make_type(ACC, fx.Float32)
         self.tid0 = fx.thread_idx.x
-        self.bid = fx.block_idx.x
+        self.bid = _cta_index(fx.block_idx.x)
         self._ids(self.tid0)
         # die-ordered slot of this CTA (layout.die_slot): bid % 8 is the XCD, XCDs
         # {0, 5, 6, 7} / {1, 2, 3, 4} are the two dies

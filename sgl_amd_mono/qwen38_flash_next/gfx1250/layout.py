@@ -56,6 +56,7 @@ def check_target():
 # arrives sooner within a die than across the two; one die streams half the bandwidth.
 XCDS = 8
 DIE_XCDS = ((0, 5, 6, 7), (1, 2, 3, 4))
+XCC0_XCD = 1  # the XCD number, in this numbering, of hardware XCC 0 (base._cta_index)
 DIES = 2
 DIE_CTAS = BLOCKS // DIES  # 128
 PLACE_MODES = ("bid", "die", "spread")
