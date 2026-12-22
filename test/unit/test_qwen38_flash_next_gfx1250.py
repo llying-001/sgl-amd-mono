@@ -94,13 +94,11 @@ def test_the_plugin_registers_the_target_and_the_draft_for_gfx1250():
     assert found is None and "gfx950" in why
 
 
-def test_the_widths_are_one_and_two_requests_and_a_constant_away_from_eight():
-    assert q38.GFX1250_MAX_R == q38.MAX_R == 2
-    assert q38.SPEC.devices["gfx1250"].widths == (4, 8)
+def test_the_widths_are_one_to_four_requests():
+    assert q38.GFX1250_MAX_R == q38.MAX_R == 4
+    assert q38.SPEC.devices["gfx1250"].widths == (4, 8, 12, 16)
     # the draft: a draft extend of R x 4 rows or a draft decode of R x 1
-    assert mtp.SPEC.devices["gfx1250"].widths == tuple(range(1, 9))
-    # everything below the spec is written for S = 4 R up to 32 rows: the widths
-    # are the spec's constant alone
+    assert mtp.SPEC.devices["gfx1250"].widths == tuple(range(1, 17))
     assert q38.WIDTHS == tuple(
         range(q38.TOKENS, q38.MAX_R * q38.TOKENS + 1, q38.TOKENS)
     )

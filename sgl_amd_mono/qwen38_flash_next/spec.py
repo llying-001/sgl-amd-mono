@@ -81,15 +81,14 @@ logger = logging.getLogger(__name__)
 ISA = "gfx1250" if GFX1250 else "gfx950"
 # What the gfx1250 (MI455) kernels are built for, where it differs from gfx950:
 # * requests a launch: 1..GFX1250_MAX_R (the stages are written for S = 4 R rows up
-#   to 32; raising this constant is the whole change once the wider launches are
-#   validated);
+#   to 32, the MoE stages' LDS holds 16); SGLang's kernels serve larger steps;
 # * the Quark MXFP4 checkpoint only (no native block-FP8 launches);
 # * BF16 GDN SSM states only (--mamba-ssm-dtype bfloat16);
 # * an 8-slot QSA index-key ring (SGLang's size for 4 verify rows), checked against
 #   the live pool at a batch size's first step (``gfx1250/runner.py``);
 # * SGLang's QSA MTP index sharing stays on: the draft extend launch publishes the
 #   selection, the draft decode launches reuse it (``draft.py``).
-GFX1250_MAX_R = 2
+GFX1250_MAX_R = 4
 MAX_R = GFX1250_MAX_R if GFX1250 else 8  # requests a launch takes at most
 TOKENS = 4  # rows a request: NEXTN's 3 draft steps + 1
 TP = 1
