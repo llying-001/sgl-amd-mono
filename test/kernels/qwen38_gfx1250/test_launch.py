@@ -22,7 +22,12 @@ in another order than SGLang's) moves some of them by one bf16 step. So:
   output within ``CHAIN_TOL`` (``_check_chain``). So what separates a row from SGLang's
   recording is the mixer's rounding: one step in the row's largest element rescales all of
   the row's FP8 codes, and a block at the cutoff can change;
+* the K / V rows and index keys a QSA layer stores are SGLang's bytes for the launch's own
+  mixer output;
 * a graph replay is bit-identical to the eager launch on the same inputs.
+
+The QSA layer and the draft run with a bf16 and with an FP8 K / V cache (``kv8``: the
+recorded steps on SGLang's cast of the pools, ``fixtures.Fixture``).
 """
 
 import pytest
@@ -51,8 +56,14 @@ CHAINED = (
     "q",
 )  # exact from the launch's own a.mixx: not compared to the recording
 
+# half a step of E4M3 of each of two rounded values: relative, and of its subnormals
+FP8_HALF, FP8_TINY = 2.0**-4, 2.0**-9
+
 CASES = [("verify", i) for i in range(4)] + [("draft_extend", 0), ("draft_decode", 0)]
 IDS = ["gdn", "ple_gdn", "gdn2", "qsa", "extend", "decode"]
+# (kind, layer, FP8 K / V cache): only a QSA layer reads or writes one
+KV_CASES = [(*c, False) for c in CASES] + [(*c, True) for c in CASES[3:]]
+KV_IDS = IDS + [i + "_kv8" for i in IDS[3:]]
 
 
 def _build(bench):
@@ -63,14 +74,18 @@ def _build(bench):
     return build_qwen38_flash_next_kernel(bench.key)
 
 
-def _row_err(got, want, mask=None):
-    """max |got - want| of each row, as a fraction of the row's largest |want|."""
+def _row_err(got, want, mask=None, fp8=False):
+    """max |got - want| of each row, as a fraction of the row's largest |want|. ``fp8``:
+    beyond what rounding both sides to E4M3 can add."""
     n = want.shape[0]
     g, w = got.double().reshape(n, -1), want.double().reshape(n, -1)
     if mask is not None:
         m = mask.reshape(n, -1)
         g, w = torch.where(m, g, 0.0), torch.where(m, w, 0.0)
-    return ((g - w).abs() / w.abs().amax(1, keepdim=True).clamp_min(1e-30)).amax(1)
+    d = (g - w).abs()
+    if fp8:
+        d = (d - FP8_HALF * (g.abs() + w.abs()) - FP8_TINY).clamp_min(0.0)
+    return (d / w.abs().amax(1, keepdim=True).clamp_min(1e-30)).amax(1)
 
 
 def _flipped_rows(bench) -> set:
@@ -106,7 +121,8 @@ def _check_chain(bench):
     n = bench.host.S
     x = bench.read("a.mixx")[0].reshape(n, -1).clone()
     prefix = f"model.layers.{bench.layer}."
-    t = REF.qsa_attention_block(bench.W, prefix, x, bench.step.pools(), bench.P, bench.batch)  # fmt: skip
+    pools = bench.step.pools()
+    t = REF.qsa_attention_block(bench.W, prefix, x, pools, bench.P, bench.batch)
     qp = [t["qkv"]] + ([t["qk_idx"]] if "qk_idx" in t else [])
     want = {"qp": torch.cat([v.reshape(n, -1) for v in qp], 1), "q": t["q"]}
     for name, v in want.items():
@@ -119,6 +135,13 @@ def _check_chain(bench):
         assert got == [set(r) - {-1} for r in t["blocks"].tolist()], "selection"
     err = _row_err(bench.read("og")[0], t["og"])
     assert float(err.max()) <= CHAIN_TOL, ("og", err.tolist())
+    # the stored rows, byte for byte (compressed slot 0: SGLang's dump)
+    for name in ("k", "v") + (("ring", "comp") if "sel" in bench.regions else ()):
+        got, want = (
+            p[bench.P + name].contiguous().view(torch.uint8)[name == "comp" :]
+            for p in (bench.pools, pools)
+        )
+        assert torch.equal(got, want), f"{name}: not SGLang's bytes from the same x"
 
 
 def _bf16_region(bench, name):
@@ -185,7 +208,7 @@ def _check(bench):
         got, written = bench.read(name)
         mask = e.mask if e.mask is not None else torch.ones_like(written)
         assert bool((written | ~mask).all()), f"{name}: pairs not written"
-        err = _row_err(got, e.value, mask)
+        err = _row_err(got, e.value, mask, fp8=name == "kvnew" and bench.key.kv_fp8)
         worst[name] = float(err.max())
         for t, v in enumerate(err.tolist()):
             late = name in AFTER_SELECT and len(err) == n and t in flipped
@@ -209,7 +232,8 @@ def _check(bench):
             keep[list(reserved)] = False
             got, want = got[keep], want[keep]
         if want.is_floating_point():
-            assert float(_row_err(got[None], want[None])[0]) <= ROW_TOL, name
+            err = _row_err(got[None], want[None], fp8=want.dtype == REF.FP8)
+            assert float(err[0]) <= ROW_TOL, name
         elif name not in ("D.mtp_indices",):  # the selection: checked above
             assert torch.equal(got, want), name
     others = [p for p in bench.pools if p not in bench.writes]
@@ -228,11 +252,11 @@ def _check(bench):
 
 
 @needs_gpu
-@pytest.mark.parametrize("case", CASES, ids=IDS)
+@pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
 @pytest.mark.parametrize("name", ["r1", "r2", "r1_100k", "r3", "r4"])
 def test_launch_matches_sglang(name, case):
-    kind, layer = case
-    fx = load_fixture(name)
+    kind, layer, kv_fp8 = case
+    fx = load_fixture(name, kv_fp8=kv_fp8)
     launch = None
     for index in range(sum(k == kind for k, _ in fx.kinds())):
         bench = StageBench(fx.step(kind, index), layer)
@@ -245,11 +269,31 @@ def test_launch_matches_sglang(name, case):
 
 
 @needs_gpu
-@pytest.mark.parametrize("case", CASES, ids=IDS)
+@pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
+@pytest.mark.parametrize("name", ["r1", "r2", "r1_100k", "r3", "r4"])
+def test_stages_match_sglang_on_the_launchs_own_inputs(name, case):
+    """The launch's own error alone: every stage against SGLang's ops on the launch's values of
+    the stage's inputs, and the bytes a QSA layer stores (``_check_stages``, ``_check_chain``).
+    ``test_launch_matches_sglang`` also has what SGLang's forward makes of a mixer output that
+    differs in its last bit; the two together tell which of them a deviation is."""
+    kind, layer, kv_fp8 = case
+    fx = load_fixture(name, kv_fp8=kv_fp8)
+    launch = None
+    for index in range(sum(k == kind for k, _ in fx.kinds())):
+        bench = StageBench(fx.step(kind, index), layer)
+        launch = launch or _build(bench)
+        bench.run(launch)
+        if bench.kind == "qsa":
+            _check_chain(bench)
+        _check_stages(bench)
+
+
+@needs_gpu
+@pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
 @pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"])
 def test_graph_replay_is_the_eager_launch(name, case):
-    kind, layer = case
-    fx = load_fixture(name)
+    kind, layer, kv_fp8 = case
+    fx = load_fixture(name, kv_fp8=kv_fp8)
     steps = fx.steps(kind)[:4]
     eager, launch = [], None
     for step in steps:
@@ -281,13 +325,13 @@ RACE_REPLAYS = 3000
 
 
 @needs_gpu
-@pytest.mark.parametrize("case", CASES, ids=IDS)
+@pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
 @pytest.mark.parametrize("name", ["r1", "r2", "r1_100k", "r3", "r4"])
 def test_replays_on_changing_inputs_keep_their_bits(name, case):
     from qwen38_gfx1250.fixtures import _BATCH_TENSORS, _storages
 
-    kind, layer = case
-    steps = load_fixture(name).steps(kind)[:4]
+    kind, layer, kv_fp8 = case
+    steps = load_fixture(name, kv_fp8=kv_fp8).steps(kind)[:4]
     want, launch = [], None
     for step in steps:
         bench = StageBench(step, layer)

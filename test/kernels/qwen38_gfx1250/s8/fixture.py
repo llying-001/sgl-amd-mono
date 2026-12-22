@@ -18,6 +18,9 @@ References of ``og = bf16(bf16(o) * sigmoid(gate))``:
 * ``ref_sglang``: SGLang's own ops on the same pools
   (``sparse_gqa_decode_splitk_triton`` over ``expand_qsa_block_indices``, then
   ``fused_sigmoid_mul``), with this step's rows stored in the pool first as SGLang does.
+
+``kv_fp8``: the pools are FP8 E4M3 (SGLang's cast, ``MHATokenToKVPool.set_kv_buffer``), and
+``kvnew`` holds the values the cache keeps of this step's rows, as the prep stage leaves it.
 """
 
 from types import SimpleNamespace
@@ -30,6 +33,28 @@ QP_ROWS = 24 * 512 + 512 + 512 + 640
 SEL_STRIDE = 1026
 RTT_STRIDE = 262144 + 64
 LOG2E_F32 = 1.4426950408
+BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
+
+
+def rows_of(pool, slots):
+    """Rows ``slots`` of a K / V pool as bf16 (an FP8 pool's values are exact in bf16)."""
+    if pool.dtype != FP8:
+        return pool[slots]
+    return pool.view(torch.uint8)[slots].view(FP8).to(BF16)
+
+
+def put_rows(pool, slots, rows):
+    """``pool[slots] = rows``, cast to the pool's dtype."""
+    if pool.dtype != FP8:
+        pool[slots] = rows
+    else:
+        pool.view(torch.uint8)[slots] = rows.to(FP8).view(torch.uint8)
+
+
+def pool_sum(pool):
+    """A checksum of a pool's bytes."""
+    ints = {1: torch.uint8, 2: torch.int16}[pool.element_size()]
+    return pool.view(ints).sum(dtype=torch.int64)
 
 
 def gen(seed):
@@ -46,6 +71,7 @@ def make_case(
     qscale=1.0,
     dev="cuda",
     sorted_sel=False,
+    kv_fp8=False,
 ):
     """``contexts``: committed length of each real request (its rows sit at positions
     P .. P + L - 1); ``pads`` pad requests follow (request slot 0, position 0, a sequence
@@ -133,6 +159,9 @@ def make_case(
     gate = (torch.randn(S, QH, HD, generator=g) * 2.0).to(torch.bfloat16)
     knew = torch.randn(S, KVH, HD, generator=g).to(torch.bfloat16)
     vnew = torch.randn(S, KVH, HD, generator=g).to(torch.bfloat16)
+    if kv_fp8:
+        kbuf, vbuf = kbuf.to(FP8), vbuf.to(FP8)
+        knew, vnew = (x.to(FP8).to(BF16) for x in (knew, vnew))
     # out_cache_loc: a real row's slot from its request's table; pads write slot 0
     out_loc = torch.tensor(
         [
@@ -144,7 +173,7 @@ def make_case(
         mode="blocks", R=RT, L=L, S=S, real_rows=R * L, pads=pads, contexts=list(contexts), dev=dev,
         kbuf=kbuf, vbuf=vbuf, rtt=rtt.to(dev), reqs=torch.tensor(reqs), p0=torch.tensor(p0),
         row_req=row_req, pos0=pos0, pos=pos, seq=seq, blocks=blocks, nsel=nsel, locs=locs,
-        q=q, gate=gate, knew=knew, vnew=vnew, out_loc=out_loc, nslot=nslot,
+        q=q, gate=gate, knew=knew, vnew=vnew, out_loc=out_loc, nslot=nslot, kv_fp8=kv_fp8,
     )  # fmt: skip
 
 
@@ -155,7 +184,7 @@ MTP_WIDTH, MTP_TAIL = (
 MTP_STRIDE = MTP_WIDTH + MTP_TAIL
 
 
-def make_decode_case(caps, drafted, seed=0, big=False, qscale=1.0, dev="cuda"):
+def make_decode_case(caps, drafted, seed=0, big=False, qscale=1.0, dev="cuda", kv_fp8=False):  # fmt: skip
     """A draft decode step under SGLang's MTP index sharing: request r's selection was captured
     by the draft extend at sequence length ``caps[r]`` (kept as 2051 token indices, valid ones
     first, in ``mtp_indices[request]``), ``drafted[r]`` (0..3) positions were drafted since, and
@@ -170,6 +199,7 @@ def make_decode_case(caps, drafted, seed=0, big=False, qscale=1.0, dev="cuda"):
         big=big,
         qscale=qscale,
         dev=dev,
+        kv_fp8=kv_fp8,
     )
     nreq = cs.rtt.shape[0]
     idx = torch.zeros(nreq, MTP_STRIDE, dtype=torch.int32)
@@ -247,7 +277,7 @@ def row_kv(cs, t, toks):
     slots = cs.rtt[
         int(cs.row_req[t]), toks.clamp(max=pos0 - 1 if pos0 > 0 else 0).to(cs.dev)
     ].long()
-    k, v = cs.kbuf[slots].cpu(), cs.vbuf[slots].cpu()
+    k, v = rows_of(cs.kbuf, slots).cpu(), rows_of(cs.vbuf, slots).cpu()
     nr = (t // L) * L + (toks[inb] - pos0)
     k[inb], v[inb] = cs.knew[nr], cs.vnew[nr]
     return k, v
@@ -325,8 +355,9 @@ def ref_sglang(cs):
 
     n, dev = cs.real_rows, cs.dev
     loc = cs.out_loc[:n].to(dev)
-    keep_k, keep_v = cs.kbuf[loc].clone(), cs.vbuf[loc].clone()
-    cs.kbuf[loc], cs.vbuf[loc] = cs.knew[:n].to(dev), cs.vnew[:n].to(dev)
+    keep_k, keep_v = rows_of(cs.kbuf, loc).clone(), rows_of(cs.vbuf, loc).clone()
+    put_rows(cs.kbuf, loc, cs.knew[:n].to(dev))
+    put_rows(cs.vbuf, loc, cs.vnew[:n].to(dev))
     if cs.mode == "list":
         # QSAMTPSharedSparseIndices.lookup: the frozen selection, then the drafted positions right
         # after its valid entries
@@ -351,7 +382,8 @@ def ref_sglang(cs):
     )  # fmt: skip
     out = fused_sigmoid_mul(out.reshape(n, -1), cs.gate[:n].to(dev), inplace=True)
     torch.cuda.synchronize()
-    cs.kbuf[loc], cs.vbuf[loc] = keep_k, keep_v
+    put_rows(cs.kbuf, loc, keep_k)
+    put_rows(cs.vbuf, loc, keep_v)
     return out.reshape(n, QH, HD).cpu()
 
 
@@ -359,8 +391,9 @@ def poison_new_slots(cs):
     """NaN in the pool rows of this step's tokens (the real rows' out_cache_loc): the kernel
     must take them from kvnew."""
     loc = cs.out_loc[: cs.real_rows].to(cs.dev)
-    cs.kbuf[loc] = float("nan")
-    cs.vbuf[loc] = float("nan")
+    nan = torch.full((loc.numel(), KVH, HD), float("nan"), dtype=BF16, device=cs.dev)
+    put_rows(cs.kbuf, loc, nan)
+    put_rows(cs.vbuf, loc, nan)
 
 
 # ---------------------------------------------------------------- mailbox images
@@ -414,7 +447,7 @@ def expected_part(cs):
         slots = cs.rtt[
             int(cs.row_req[t]), tok.clamp(max=max(pos0 - 1, 0)).to(cs.dev)
         ].long()
-        k = cs.kbuf[slots].cpu().float()  # [n4, 2, 256]
+        k = rows_of(cs.kbuf, slots).cpu().float()  # [n4, 2, 256]
         qs = scaled_q(cs.q[t]).float()
         for kvh in range(KVH):
             s = qs[kvh * HPK : (kvh + 1) * HPK] @ k[:, kvh].T  # [12, n4]

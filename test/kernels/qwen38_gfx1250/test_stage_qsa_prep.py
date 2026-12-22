@@ -21,7 +21,9 @@ The stage alone in B1's harness (256 CTAs x 512 threads), against three referenc
 
 Everything is compared bit for bit (SGLang's dump slots aside: ring rows [0, 8) and
 compressed slot 0, where its pad and non-boundary rows race), and no other pool row may
-change (KV slot 0 included: SGLang's store skips it). Also: the latency inside a graph
+change (KV slot 0 included: SGLang's store skips it). ``kv8``: an FP8 K / V cache, whose
+bytes are those of SGLang's store and whose kept values are ``kvnew`` (every bf16 value goes
+through the V path once). Also: the latency inside a graph
 replay against the 4 us budget, and register / spill / code-size statistics.
 
     test/kernels/qwen38_gfx1250/s6/run.sh gpu "s6 tests" -- \\
@@ -79,6 +81,11 @@ CASES = [
     ("draft_group4", 4, 1, [4099, 515, 1026, 71], dict(mrope=True)),
     ("draft_no_group", 2, 1, [4096, 514], {}),  # no group completes
     ("draft_no_indexer", 2, 1, [4099, 514], dict(index=False)),
+    # an FP8 K / V cache (--kv-cache-dtype fp8_e4m3)
+    ("s4_kv8", 1, 4, [4097], dict(mrope=True, kv_fp8=True)),
+    ("s8_pad_kv8", 2, 4, [1234, 1], dict(npad=1, kv_fp8=True)),
+    ("s32_kv8", 8, 4, [64 * i + 3 + i for i in range(8)], dict(kv_fp8=True)),
+    ("draft_no_indexer_kv8", 2, 1, [4099, 514], dict(index=False, kv_fp8=True)),
 ]
 
 
@@ -310,15 +317,19 @@ def _oracle_check(bench, reports, state):
     assert not moved, moved
 
 
+kv_dtypes = pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "kv8"])
+
+
 @gpu
+@kv_dtypes
 @pytest.mark.parametrize("kind", ["verify", "draft_extend", "draft_decode"])
 @pytest.mark.parametrize(
     "name", ["r1", "r2", "r1s", "r3", "r4"], ids=["S4", "S8", "S4short", "S12", "S16"]
 )
-def test_oracle_eager(env, fixture_of, name, kind):
+def test_oracle_eager(env, fixture_of, name, kind, kv_fp8):
     """The stage on forwards SGLang ran: every output and state write is SGLang's."""
     R, C, dev, _ = env
-    fx = fixture_of(name)
+    fx = fixture_of(name, kv_fp8)
     phases = []
     for index in ORACLE_STEPS[kind]:
         step = fx.step(kind, index)
@@ -336,15 +347,16 @@ def test_oracle_eager(env, fixture_of, name, kind):
 
 
 @gpu
+@kv_dtypes
 @pytest.mark.parametrize("kind", ["verify", "draft_extend", "draft_decode"])
 @pytest.mark.parametrize(
     "name", ["r1", "r2", "r3", "r4"], ids=["S4", "S8", "S12", "S16"]
 )
-def test_oracle_graph_replay(env, fixture_of, name, kind):
+def test_oracle_graph_replay(env, fixture_of, name, kind, kv_fp8):
     """A captured graph replayed over consecutive recorded steps (the pools, the batch
     and ``qp`` change in place between replays)."""
     R, C, dev, _ = env
-    fx = fixture_of(name)
+    fx = fixture_of(name, kv_fp8)
     steps = fx.steps(kind)
     bench, launch, outs, state = _oracle_bench(C, steps[0])
     bench.publish("qp")
@@ -507,6 +519,31 @@ def test_stage(env, name):
 
 
 @gpu
+def test_every_value_is_kept_as_sglangs_fp8_cache_keeps_it(env):
+    """All 65536 bf16 values as V: the stored bytes are SGLang's (a NaN of the value's sign
+    past the FP8 range), ``kvnew`` the values they stand for."""
+    R, C, dev, _ = env
+    from sglang.srt.mem_cache.memory_pool import _fp8_store_kv
+
+    c = _case(env, "s32_kv8")
+    ph, S, n = C.PrepHost(c), c.S, c.S * R.KVH * R.HD
+    values = torch.arange(-32768, 32768, dtype=torch.int32, device=dev)
+    values = values.to(torch.int16).view(R.BF)
+    k = torch.zeros(S, R.KVH, R.HD, dtype=R.BF, device=dev)
+    for i in range(0, values.numel(), n):
+        v = values[i : i + n].view(S, R.KVH, R.HD)
+        c.qp[:, R.QP_V_OFF : R.QP_IDX_OFF] = v.reshape(S, -1)
+        got = ph.step()["kvnew"][:, R.KVH * R.HD :]
+        want = torch.zeros(c.vbuf.shape, dtype=R.FP8, device=dev)
+        _fp8_store_kv(k, v, torch.zeros_like(want), want, c.loc)
+        want = want.view(torch.uint8)[c.loc]
+        assert torch.equal(c.vbuf.view(torch.uint8)[c.loc], want), i
+        kept = want.view(R.FP8).to(R.BF).reshape(S, -1)
+        assert torch.equal(got.isnan(), kept.isnan()), i
+        assert torch.equal(got.nan_to_num(7.0), kept.nan_to_num(7.0)), i
+
+
+@gpu
 def test_stage_text_positions_1d(env):
     """1-D text positions (``pos_stride`` 0: the three MRoPE axes read one row), as the
     forward of a request without images passes them."""
@@ -568,7 +605,7 @@ def test_stage_other_placement(env):
 
 
 @gpu
-@pytest.mark.parametrize("name", ["s4_straddle2", "s8_pad", "draft_group"])
+@pytest.mark.parametrize("name", ["s4_straddle2", "s8_pad", "draft_group", "s8_pad_kv8"])  # fmt: skip
 def test_stage_graph_replay(env, name):
     """Under CUDA graph replay, with new ``qp`` and new ring contents every replay."""
     R, C, dev, _ = env

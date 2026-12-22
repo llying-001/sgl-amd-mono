@@ -52,7 +52,7 @@ QP_ROWS = QH * 2 * HD + 2 * KVH * HD + (IH + 1) * ID  # 13952
 QP_K_OFF = QH * 2 * HD
 QP_V_OFF = QP_K_OFF + KVH * HD
 QP_IDX_OFF = QP_V_OFF + KVH * HD
-F32, BF = torch.float32, torch.bfloat16
+F32, BF, FP8 = torch.float32, torch.bfloat16, torch.float8_e4m3fn
 
 # the arithmetic of SGLang's kernels (module docstring); ``probe_numerics.py`` tries the others
 ATTN_SUM = ("triton",)  # see ``ssq_attn``
@@ -228,7 +228,7 @@ class Case:
     ``pos3`` [3, S] int64: the RoPE positions the forward passes (MRoPE's three axes);
     ``seq`` [R] int64: ``seq_lens`` = each request's first sequence position; ``req``
     [R] int64 request pool slots (0 = a pad request: seq 1, positions 0, loc 0); ``loc``
-    [S] int64 ``out_cache_loc``. Pools: ``kbuf`` / ``vbuf`` [slots, 2, 256] bf16, ``ring``
+    [S] int64 ``out_cache_loc``. Pools: ``kbuf`` / ``vbuf`` [slots, 2, 256] bf16 or FP8, ``ring``
     [req_slots * ring_n, 1, 128] bf16, ``rope_pos`` [req_slots * ring_n, 3] int64, ``comp``
     [cap, 1, 128] bf16, ``rtt`` [req_slots, width] int32."""
 
@@ -269,8 +269,16 @@ class Case:
             comp=self.comp,
         )
 
+    @property
+    def kv_fp8(self):
+        return self.kbuf.dtype == FP8
+
     def clone_pools(self):
-        return {k: v.clone() for k, v in self.pools().items()}
+        """Copies of the pools; an FP8 one as its bytes (torch indexes no FP8 tensor)."""
+        return {
+            k: (v.view(torch.uint8) if v.dtype == FP8 else v).clone()
+            for k, v in self.pools().items()
+        }
 
 
 def make_cos_sin(max_pos, device):
@@ -282,7 +290,7 @@ def make_cos_sin(max_pos, device):
 
 
 def make_case(R, L, seqs, device, *, seed=0, npad=0, mrope=False, ring_n=8, req_slots=12,
-              kv_pages=None, page=64, max_pos=None, cos_sin=None, index=True, scale=1.0, note=""):  # fmt: skip
+              kv_pages=None, page=64, max_pos=None, cos_sin=None, index=True, scale=1.0, note="", kv_fp8=False):  # fmt: skip
     """A random step: request r (pool slot ``req_slots - 1 - r``: not the batch row) starts
     at sequence position ``seqs[r]``; its tokens sit in SGLang-style pages of 64 KV slots
     (page 0 is never allocated: KV slot 0 and compressed slot 0 are the dumps). The last
@@ -339,6 +347,8 @@ def make_case(R, L, seqs, device, *, seed=0, npad=0, mrope=False, ring_n=8, req_
         if isinstance(v, torch.Tensor):
             setattr(c, k, v.to(device))
     c.cos_sin = cos_sin if cos_sin is not None else make_cos_sin(max_pos, device)
+    if kv_fp8:
+        c.kbuf, c.vbuf = c.kbuf.to(FP8), c.vbuf.to(FP8)
     return c
 
 
@@ -409,11 +419,17 @@ def prep_ref(c: Case, attn_sum=None, attn_rope=None, index_rope=None, comp_mean=
     k = rope_attn(ky, pos3, c.cos_sin, attn_rope)
     v = c.qp[:, QP_V_OFF:QP_IDX_OFF].reshape(S, KVH, HD)
     out["q"] = q.to(BF)
-    out["kvnew"] = torch.cat([k.to(BF).reshape(S, -1), v.reshape(S, -1)], dim=1)
+    k = k.to(BF)
+    kept_k, kept_v = k, v  # what the cache holds of the rows
+    if c.kv_fp8:
+        kept_k, kept_v = k.to(FP8), v.to(FP8)
+        k, v = kept_k.to(BF), kept_v.to(BF)
+        kept_k, kept_v = kept_k.view(torch.uint8), kept_v.view(torch.uint8)
+    out["kvnew"] = torch.cat([k.reshape(S, -1), v.reshape(S, -1)], dim=1)
     for t in range(S):  # SGLang's store_cache skips the reserved slot 0 (pad rows)
         if int(c.loc[t]) != 0:
-            pools["kbuf"][int(c.loc[t])] = k[t].to(BF)
-            pools["vbuf"][int(c.loc[t])] = v[t]
+            pools["kbuf"][int(c.loc[t])] = kept_k[t]
+            pools["vbuf"][int(c.loc[t])] = kept_v[t]
     if not c.index:
         out["pools"] = pools
         return out
@@ -521,16 +537,28 @@ def prep_sglang(c: Case):
     _, (q, k) = sglang_qk(c)
     v = c.qp[:, QP_V_OFF:QP_IDX_OFF].reshape(S, KVH, HD)
     out["q"] = q
-    out["kvnew"] = torch.cat([k.reshape(S, -1), v.reshape(S, -1)], dim=1)
-    # MHATokenToKVPool.set_kv_buffer -> _set_kv_buffer_impl on HIP (bf16 pool)
-    from sglang.kernels.ops.kvcache.kvcache import store_cache
-
     kc, vc = pools["kbuf"], pools["vbuf"]
-    store_cache(
-        k.reshape(S, -1).contiguous(), v.reshape(S, -1).contiguous(),
-        kc.view(kc.shape[0], -1), vc.view(vc.shape[0], -1), c.loc,
-        row_bytes=KVH * HD * 2, v_row_bytes=KVH * HD * 2, size_limit=kc.shape[0],
-    )  # fmt: skip
+    if c.kv_fp8:
+        # MHATokenToKVPool.set_kv_buffer -> _fp8_store_kv; the attention reads this step's
+        # rows back from the cache (the pad rows', which it skips, are never read)
+        from sglang.srt.mem_cache.memory_pool import _fp8_store_kv
+
+        _fp8_store_kv(k, v, kc.view(FP8), vc.view(FP8), c.loc)
+        kr, vr = (
+            torch.where((c.loc != 0)[:, None, None], p[c.loc], x.to(FP8).view(torch.uint8))
+            for p, x in ((kc, k), (vc, v))
+        )  # fmt: skip
+        k, v = kr.view(FP8).to(BF), vr.view(FP8).to(BF)
+    else:
+        # MHATokenToKVPool.set_kv_buffer -> _set_kv_buffer_impl on HIP (bf16 pool)
+        from sglang.kernels.ops.kvcache.kvcache import store_cache
+
+        store_cache(
+            k.reshape(S, -1).contiguous(), v.reshape(S, -1).contiguous(),
+            kc.view(kc.shape[0], -1), vc.view(vc.shape[0], -1), c.loc,
+            row_bytes=KVH * HD * 2, v_row_bytes=KVH * HD * 2, size_limit=kc.shape[0],
+        )  # fmt: skip
+    out["kvnew"] = torch.cat([k.reshape(S, -1), v.reshape(S, -1)], dim=1)
     torch.cuda.synchronize()
     if not c.index:
         out["pools"] = pools

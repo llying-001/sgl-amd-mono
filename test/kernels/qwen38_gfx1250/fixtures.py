@@ -13,7 +13,7 @@ trace of the same forward (``reference``), which is checked against SGLang op by
 op while it is recorded. The record is dumped to ``QWEN38_FIXTURE_DIR`` and a
 stage test loads it (``load``) in a few seconds, without SGLang's start-up.
 
-    fx = fixtures.load("r1")          # R = 1: 4 verify rows
+    fx = fixtures.load("r1")          # R = 1: 4 verify rows (kv_fp8=True: FP8 K / V)
     step = fx.step("verify")          # .batch, .pools (before), .post, .trace
     W = fx.target                     # SGLang's params by name, on the GPU
 """
@@ -74,6 +74,21 @@ class Pools(dict):
                 copies[key] = _storage_tensor(t).clone()
             out[name] = _view_of(copies[key], t)
         return out
+
+
+def fp8_kv(pools: Pools) -> Pools:
+    """``pools`` with FP8 K / V caches in place of the bf16 ones: every row as SGLang's own
+    FP8 store casts it (``_fp8_store_kv``), the other pools as they are."""
+    from sglang.srt.mem_cache.memory_pool import _fp8_store_kv
+
+    out = Pools(pools)
+    for name in [n for n in pools if n.endswith(".k")]:
+        k, v = pools[name], pools[name[:-1] + "v"]
+        kc, vc = (torch.zeros(k.shape, dtype=REF.FP8, device=k.device) for _ in "kv")
+        loc = torch.arange(k.shape[0], device=k.device)
+        _fp8_store_kv(k, v, kc, vc, loc, skip_loc=-1)
+        out[name], out[name[:-1] + "v"] = kc, vc
+    return out
 
 
 def _storage_tensor(t: torch.Tensor) -> torch.Tensor:
@@ -528,10 +543,15 @@ class Step:
 
 
 class Fixture:
-    """A dumped session: ``target`` / ``draft`` weights, ``meta``, and the steps."""
+    """A dumped session: ``target`` / ``draft`` weights, ``meta``, and the steps.
 
-    def __init__(self, name: str, root: Optional[str] = None, device="cuda"):
-        self.name, self.device = name, device
+    ``kv_fp8``: the recorded steps as SGLang computes them with ``--kv-cache-dtype
+    fp8_e4m3`` (needs a GPU). The sessions ran with bf16 K / V: a step starts from the
+    recorded pools with the K / V caches cast by SGLang's own store (``fp8_kv``), and its
+    trace and the pools after it are the oracle's chain of SGLang's operators on them."""
+
+    def __init__(self, name: str, root: Optional[str] = None, device="cuda", kv_fp8=False):  # fmt: skip
+        self.name, self.device, self.kv_fp8 = name, device, kv_fp8
         self.root = root or os.path.join(FIXTURE_DIR, "fx")
         self.dir = os.path.join(self.root, name)
         if not os.path.exists(os.path.join(self.dir, "meta.pt")):
@@ -544,6 +564,7 @@ class Fixture:
         self.target = Weights(wdir, False, device)
         self.draft = Weights(wdir, True, device)
         self._records: dict = {}
+        self._fp8: dict = {}  # order -> (trace, the pools after the step)
 
     @property
     def n_layers(self) -> int:
@@ -568,7 +589,7 @@ class Fixture:
         """The ``index``-th recorded forward of ``kind``."""
         order = self.meta["steps"].index((kind, index))
         rec = self._file("step", order)
-        return Step(
+        step = Step(
             kind=kind,
             index=index,
             batch=_batch_from(rec["batch"], self.device),
@@ -578,12 +599,22 @@ class Fixture:
             _fixture=self,
             _order=order,
         )
+        if self.kv_fp8:
+            if order not in self._fp8:
+                pools = step.pools()
+                trace = oracle_forward(step, self.weights(kind), pools, self.n_layers)
+                self._fp8[order] = _to_cpu(trace), pools
+            step.trace = _to_dev(self._fp8[order][0], self.device)
+            step.out, step.proof = {}, {}  # SGLang's bf16 forward's
+        return step
 
     def steps(self, kind: Optional[str] = None) -> list:
         """Every recorded forward (of ``kind``), in the order SGLang ran them."""
         return [self.step(k, i) for k, i in self.meta["steps"] if kind in (None, k)]
 
     def _pools_at(self, order: int, after: bool) -> Pools:
+        if self.kv_fp8 and after:
+            return self._fp8[order][1].clone()
         pools, storages = _empty_pools(self.meta["pool_layout"], self.device)
         _apply_diff(storages, self._file("base"))
         for k in range(order + 1):
@@ -592,15 +623,15 @@ class Fixture:
                 _apply_diff(storages, rec["pre"])
             if k < order or after:
                 _apply_diff(storages, rec["post"])
-        return pools
+        return fp8_kv(pools) if self.kv_fp8 else pools
 
     def weights(self, kind: str) -> Weights:
         """The model a step of ``kind`` runs."""
         return self.target if kind == "verify" else self.draft
 
 
-def load(name: str, root: Optional[str] = None, device="cuda") -> Fixture:
-    return Fixture(name, root, device)
+def load(name: str, root: Optional[str] = None, device="cuda", kv_fp8=False) -> Fixture:  # fmt: skip
+    return Fixture(name, root, device, kv_fp8)
 
 
 # ---------------------------------------------------------------- building

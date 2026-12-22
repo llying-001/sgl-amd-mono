@@ -96,7 +96,7 @@ def prep_mod():
     return qsa_prep
 
 
-def make_key(R, L, rtt_stride, ring=8, seq_p0=True, mrope=True):
+def make_key(R, L, rtt_stride, ring=8, seq_p0=True, mrope=True, kv_fp8=False):
     """The build key of a QSA launch of R x L rows on pools of these strides. ``mrope``:
     the positions are [3, S] (else 1-D text positions: the three axes read one row)."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250.config import MonoBuild
@@ -109,6 +109,7 @@ def make_key(R, L, rtt_stride, ring=8, seq_p0=True, mrope=True):
         pos_stride=R * L if mrope else 0,
         seq_p0=seq_p0,
         ring=ring,
+        kv_fp8=kv_fp8,
     )
 
 
@@ -161,8 +162,9 @@ class PrepHost:
         if pos1d:
             assert bool((c.pos3 == c.pos3[:1]).all()), "1-D positions need equal axes"
         self.key = make_key(
-            c.R, c.L, c.rtt.stride(0), ring=c.ring_n, seq_p0=seq_p0, mrope=mrope
-        )
+            c.R, c.L, c.rtt.stride(0), ring=c.ring_n, seq_p0=seq_p0, mrope=mrope,
+            kv_fp8=c.kv_fp8,
+        )  # fmt: skip
         self.launch = launch or build(self.key, place, self.index, stamps)
         self.host = h = StageHost(self.key, stamps=stamps)
         dev = h.dev

@@ -3,9 +3,9 @@
 stages' inputs, launch (eager or from a CUDA graph), read and check ``og`` / ``og_amax``."""
 
 import torch
-
 from s8 import build as B
 from s8 import fixture as F
+
 from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import StageHost
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
@@ -35,6 +35,7 @@ class Bound:
         self.cs, dev = cs, cs.dev
         self.reuse = cs.mode == "list"
         kw = dict(mtp_index_stride=B.MTP_STRIDE, first_src="mtp") if self.reuse else {}
+        kw["kv_fp8"] = cs.kv_fp8
         self.host = host = StageHost(
             B.key(cs.R, cs.L, **kw), deadline_s=deadline_s, stamps=stamps
         )

@@ -39,12 +39,12 @@ def pytest_configure(config):
         reference.setup()
 
 
-def load_fixture(name: str, device: str = "cuda"):
+def load_fixture(name: str, device: str = "cuda", kv_fp8: bool = False):
     """``fixtures.load(name)``, or skip with the command that builds it."""
     from qwen38_gfx1250 import fixtures
 
     try:
-        return fixtures.load(name, device=device)
+        return fixtures.load(name, device=device, kv_fp8=kv_fp8)
     except FileNotFoundError as e:
         pytest.skip(str(e))
 
@@ -56,9 +56,9 @@ _LOADED: dict = {}
 def fixture_of():
     """``fixture_of("r1")``: a dumped fixture, loaded once a session."""
 
-    def get(name: str):
-        if name not in _LOADED:
-            _LOADED[name] = load_fixture(name)
-        return _LOADED[name]
+    def get(name: str, kv_fp8: bool = False):
+        if (name, kv_fp8) not in _LOADED:
+            _LOADED[name, kv_fp8] = load_fixture(name, kv_fp8=kv_fp8)
+        return _LOADED[name, kv_fp8]
 
     return get
