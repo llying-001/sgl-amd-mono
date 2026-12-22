@@ -15,12 +15,9 @@ SIMD), segments of ``N`` steps between timeline marks of thread 0:
   (m, h) reads row slot m: 16 rows);
 * ``lds4``: the same with the rows clamped to row 3 (``base.bcol8`` at S = 4: 13
   lanes of a half read one address);
-* ``pack4`` / ``pack8``: the operand of S <= 4 / 8 rows from one / two
-  ``ds_load_b128`` and 12 / 8 DPP row shifts (``proj._act_operand``);
 * ``ld``: N x 4 ``ds_load_b128`` alone; ``ldm``: the same by the 8 lanes of 4 rows
   only (a lane-masked branch); ``ld32``: N x 4 ``ds_load_b32``;
 * ``st32`` / ``st128``: N x 4 ``ds_store_b32`` / ``ds_store_b128``;
-* ``dpp``: N x 12 DPP row shifts;
 * 16 LDS-only barriers (all waves).
 
 Run on one GPU:  python3 test/kernels/qwen38_gfx1250/s2/probe_wmma.py
@@ -50,14 +47,11 @@ SEGS = [
     ("m4", "a WMMA", 1),
     ("lds16", "a step", 1),
     ("lds4", "a step", 1),
-    ("pack4", "a step", 1),
-    ("pack8", "a step", 1),
     ("ld", "a b128 load", 4),
     ("ldm", "a b128 load", 4),
     ("ld32", "a b32 load", 4),
     ("st32", "a b32 store", 4),
     ("st128", "a b128 store", 4),
-    ("dpp", "a DPP shift", 12),
 ]
 T0 = 3  # the first segment's start mark
 
@@ -114,7 +108,6 @@ def build(step: int, limit: int):
             a = fx.Vector.from_elements([seed] * 16, fx.Int32)
             b = fx.Vector.from_elements([seed] * 16, fx.Int32)
             stride = LY.act_stride8(2560)
-            act = (c.M.ACT, stride)
             c.stamp(T0)
             acc = zero
             for _ in range_constexpr(N):
@@ -152,13 +145,6 @@ def build(step: int, limit: int):
                     acc = _wmma(a, bb, acc)
                 fx.ptr_store(acc, c.red + c.tid * 8)
                 c.stamp(T0 + 3 + si)
-            for si in range_constexpr(2):
-                acc = zero
-                for k in range_constexpr(N):
-                    bb = P._act_operand(c, act, k * 128, 0, (4, 8)[si])
-                    acc = _wmma(a, bb, acc)
-                fx.ptr_store(acc, c.red + c.tid * 8)
-                c.stamp(T0 + 5 + si)
             col = c.M.ACT + c.m * stride + c.h * 4
             for si in range_constexpr(2):
                 v = [z4] * 4
@@ -166,31 +152,26 @@ def build(step: int, limit: int):
                     v = _loads(c, col, k, c.m < 4, si == 1, v)
                     for q in range_constexpr(4):
                         _pin(v[q])
-                c.stamp(T0 + 7 + si)
+                c.stamp(T0 + 5 + si)
             for k in range_constexpr(N):
                 for q in range_constexpr(4):
                     _pin(fx.ptr_load(c.xi + (col + k * 32 + q * 8)))
-            c.stamp(T0 + 9)
+            c.stamp(T0 + 7)
             for k in range_constexpr(N):
                 for q in range_constexpr(4):
                     fx.ptr_store(seed, c.xi + (c.M.ACT + c.lane + (k * 4 + q) * 32))
-            c.stamp(T0 + 10)
+            c.stamp(T0 + 8)
             s4 = fx.Vector.from_elements([seed] * 4, fx.Int32)
             for k in range_constexpr(N):
                 for q in range_constexpr(4):
                     fx.ptr_store(s4, c.xi + (c.M.ACT + (c.lane + (k * 4 + q) * 32) * 4))
-            c.stamp(T0 + 11)
-            x = seed
-            for k in range_constexpr(N * 12):
-                x = P._row_shl(x, 4 * (1 + k % 3))
-            fx.ptr_store(x, c.xi + (c.M.ACT + c.tid))
-            c.stamp(T0 + 12)
-            c.stamp(T0 + 13)
+            c.stamp(T0 + 9)
+            c.stamp(T0 + 10)
         c.barrier()
-        c.stamp(T0 + 14)
+        c.stamp(T0 + 11)
         for _ in range_constexpr(16):
             c.barrier()
-        c.stamp(T0 + 15)
+        c.stamp(T0 + 12)
 
     return build_stage_kernel(
         MonoBuild(plan="gdn", nreq=1, ntok=4),
@@ -221,7 +202,7 @@ def main():
             assert host.error_words() == [0, 0, 0]
             tl = host.timeline.double() * TICK_NS
             seg = [tl[:, T0 + 1 + i] - tl[:, T0 + i] for i in range(ns + 1)]
-            seg.append(tl[:, T0 + 15] - tl[:, T0 + 14])
+            seg.append(tl[:, T0 + 12] - tl[:, T0 + 11])
             rows.append(torch.stack([s.median() for s in seg]))
             host.next_step()
         med = torch.stack(rows[2:]).median(0).values
