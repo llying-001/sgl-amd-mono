@@ -70,6 +70,7 @@ SCORE_CASES = [
     (2, 4, [100002, 9001], None),  # two requests of different lengths
     (2, 4, [200001, 300], None),  # one of them selects without scoring
     (2, 4, [150000, 1], [3, 0]),  # a padded request (pool slot 0)
+    (3, 4, [100003, 2050, 65001], None),
     (4, 4, [100002, 9001, 300, 2049], None),  # S = 16
     (
         8,
@@ -158,6 +159,7 @@ SELECT_CASES = [
     (2, 4, [200001, 300], None, "ties"),
     (2, 4, [150000, 1], [3, 0], "normal"),  # a padded request
     (2, 4, [262140, 262139], None, "ties"),  # 64 select tasks, 8 merges
+    (3, 4, [100003, 2050, 65001], None, "ties"),
     (4, 4, [100002, 9001, 300, 2049], None, "ties"),  # S = 16: tasks share scoring CTAs
     (4, 4, [262140, 200000, 36000, 32769], None, "normal"),
     (
@@ -229,6 +231,7 @@ PIPE_CASES = [
     (2, 4, [100002, 9001], None, 0),
     (2, 4, [200001, 300], None, 33),
     (2, 4, [150000, 1], [3, 0], 0),
+    (3, 4, [100003, 2050, 65001], None, 0),
     (4, 4, [100002, 9001, 300, 2049], None, 0),
     (4, 4, [262140, 200000, 36000, 32769], None, 37),
     (
@@ -441,7 +444,7 @@ def test_capture_writes_sglangs_shared_indices(R, p0s, reqs, accept):
 # compared with what SGLang computed. r1: one request at 32.8 K (two segments and a
 # merge); r2: 32.8 K + 9 K (S = 8, one of them single-segment); r1s: 70 tokens (no
 # scoring); r1_100k: 100 K (four segments).
-ORACLE = ["r1", "r2", "r1s", "r1_100k"]
+ORACLE = ["r1", "r2", "r1s", "r1_100k", "r3", "r4"]
 _BODIES = {}
 
 

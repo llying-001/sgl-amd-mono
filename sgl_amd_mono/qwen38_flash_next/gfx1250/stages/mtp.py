@@ -285,7 +285,10 @@ def _chunk_geom(c, t0, n):
     # pre_fc_norm_embedding | pre_fc_norm_hidden, raw: behind the widest chunk's rows
     g.NW = g.ACT + _rows_alloc(min(c.S, CHUNK_ROWS)) * g.stride
     g.n_ewr, g.n_hwr = ROW_WR * n, TOK_WR * n  # wave-rounds of the two kinds of rows
-    g.PART, g.RSTD = M.OUTS, M.OUTS + g.n_ewr + g.n_hwr  # the wave-rounds' sums; [2 n] rstd
+    g.PART, g.RSTD = (
+        M.OUTS,
+        M.OUTS + g.n_ewr + g.n_hwr,
+    )  # the wave-rounds' sums; [2 n] rstd
     g.DUMP = g.RSTD + 4 * -(-2 * n // 4)  # [32] words for the lanes that store nothing
     g.NRE, g.NRH = -(-g.n_ewr // WAVES), -(-g.n_hwr // WAVES)  # rounds a wave
     return g
@@ -353,9 +356,7 @@ def _stage_rows(c, g, ews, hws, nws, rstd_out):
         )
         pw = []
         for i in range_constexpr(TOK_WR // 4):
-            v = fx.Vector(
-                fx.ptr_load(c.xs + (g.PART + p0 + 4 * i), result_type=c.v4f)
-            )
+            v = fx.Vector(fx.ptr_load(c.xs + (g.PART + p0 + 4 * i), result_type=c.v4f))
             pw += [v[x] for x in range(4)]
         s_row = pw[0]
         for i in range_constexpr(1, ROW_WR):
@@ -381,7 +382,9 @@ def _stage_rows(c, g, ews, hws, nws, rstd_out):
         if ge < g.n_ewr:
             t = ge // ROW_WR
             at = (ge - t * ROW_WR) * (WAVE * 4) + c.lane * 4
-            _pass2(c, ews[j], _pick_u(t, rsv[0:n]), g.NW + at, g.ACT + t * g.stride + at)
+            _pass2(
+                c, ews[j], _pick_u(t, rsv[0:n]), g.NW + at, g.ACT + t * g.stride + at
+            )
     for j in range_constexpr(g.NRH):
         gh = c.wave + j * WAVES
         if gh < g.n_hwr:

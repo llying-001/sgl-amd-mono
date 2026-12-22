@@ -177,7 +177,7 @@ def _check(bench):
 
 @needs_gpu
 @pytest.mark.parametrize("case", CASES, ids=IDS)
-@pytest.mark.parametrize("name", ["r1", "r2", "r1_100k"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r1_100k", "r3", "r4"])
 def test_launch_matches_sglang(name, case):
     kind, layer = case
     fx = load_fixture(name)
@@ -194,7 +194,7 @@ def test_launch_matches_sglang(name, case):
 
 @needs_gpu
 @pytest.mark.parametrize("case", CASES, ids=IDS)
-@pytest.mark.parametrize("name", ["r1", "r2"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"])
 def test_graph_replay_is_the_eager_launch(name, case):
     kind, layer = case
     fx = load_fixture(name)
@@ -230,7 +230,7 @@ RACE_REPLAYS = 3000
 
 @needs_gpu
 @pytest.mark.parametrize("case", CASES, ids=IDS)
-@pytest.mark.parametrize("name", ["r1", "r2", "r1_100k"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r1_100k", "r3", "r4"])
 def test_replays_on_changing_inputs_keep_their_bits(name, case):
     from qwen38_gfx1250.fixtures import _BATCH_TENSORS, _storages
 

@@ -39,7 +39,7 @@ on_gfx1250 = (
 )
 needs_gpu = pytest.mark.skipif(not on_gfx1250, reason="needs a gfx1250 GPU")
 
-WIDTHS = [4, 8]
+WIDTHS = [4, 8, 12, 16]
 REPLAYS = 3
 
 
@@ -79,7 +79,7 @@ def test_task_map(S, inject, tiles):
 
 
 @pytest.mark.parametrize("kind", ["gdn", "qsa"])
-@pytest.mark.parametrize("R_", [1, 2, 8])
+@pytest.mark.parametrize("R_", [1, 2, 3, 4, 8])
 def test_launch_placement(kind, R_):
     """The launch's sites: every site on one die, a CTA one task at most, the MoE site's
     down tasks on CTAs without an out_proj tile, and the router's tiles on CTAs of that die
@@ -244,7 +244,7 @@ def test_mix_placement(S, base):
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", [1, 4, 8, 12, 32])
+@pytest.mark.parametrize("S", [1, 4, 8, 12, 16, 32])
 @pytest.mark.parametrize("site", ["a", "final"])
 def test_mix_two_tiles(S, site):
     """Two row tiles a down task and the up tasks at a base of their own, as the launch
@@ -528,7 +528,7 @@ def _oracle_site(bench, site, src_kind, lines):
 
 
 @needs_gpu
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"], ids=["R1", "R2", "R3", "R4"])
 @pytest.mark.parametrize("kind,layer,src_kind", ORACLE_SITES, ids=lambda v: str(v))
 def test_oracle_sites(name, kind, layer, src_kind):
     """Both HC sites of a recorded layer against SGLang's forward: mixx, the streams
@@ -545,7 +545,7 @@ def test_oracle_sites(name, kind, layer, src_kind):
 
 
 @needs_gpu
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"], ids=["R1", "R2", "R3", "R4"])
 @pytest.mark.parametrize(
     "kind,layer", [("verify", 3), ("draft_extend", 0), ("draft_decode", 0)]
 )
@@ -584,7 +584,7 @@ def test_oracle_final_mixer(name, kind, layer):
 
 
 @needs_gpu
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"], ids=["R1", "R2", "R3", "R4"])
 @pytest.mark.parametrize("site", ["a", "m"])
 def test_oracle_graph_replay(name, site):
     """A site of a GDN layer under CUDA graph replay on four recorded steps (new

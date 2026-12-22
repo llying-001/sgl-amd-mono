@@ -32,7 +32,7 @@ if GFX1250:
         moe_down as md,
     )
 
-ROWS = (4, 8)
+ROWS = (4, 8, 12, 16)
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an MI455")
 
 
@@ -68,7 +68,7 @@ def test_more_rows_take_the_shared_slots():
     assert not any(md.whole_tiles(S) for S in (5, 6, 8, 16, 32))
 
 
-@pytest.mark.parametrize("S", (8, 16, 32))
+@pytest.mark.parametrize("S", (8, 12, 16, 32))
 def test_every_down_task_has_one_wave_on_its_die(S):
     for ns in sorted({2, 11, 39, 40, md.max_slots(S) - 1, md.max_slots(S)}):
         if ns > md.max_slots(S):
@@ -85,7 +85,7 @@ def test_every_down_task_has_one_wave_on_its_die(S):
             assert (rg // 2) // md.SRD == die
 
 
-@pytest.mark.parametrize("S", (4, 8, 16, 32))
+@pytest.mark.parametrize("S", (4, 8, 12, 16, 32))
 def test_no_store_instruction_reaches_256_bytes(S):
     split, nbytes = md.store_parts(S)
     # routed columns x lane halves an instruction
@@ -93,7 +93,7 @@ def test_no_store_instruction_reaches_256_bytes(S):
     assert lanes * nbytes < 256
 
 
-@pytest.mark.parametrize("S", (4, 8, 16, 32))
+@pytest.mark.parametrize("S", (4, 8, 12, 16, 32))
 def test_a_tasks_records_are_close_together(S):
     """``dpart`` is a bijection of (tile, row, rank) onto the region's cache lines; a routed row's two tiles
     are one 128 B record and the shared expert's rows (rank 10 of every row) are adjacent records."""

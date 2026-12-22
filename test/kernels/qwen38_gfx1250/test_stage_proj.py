@@ -57,7 +57,7 @@ needs_gpu = pytest.mark.skipif(
     reason="needs a gfx1250 GPU",
 )
 
-WIDTHS = [4, 8]
+WIDTHS = [4, 8, 12, 16]
 TICK_NS = 1e9 / 99.85e6  # the in-kernel clock
 IP_BYTES = LY.IP_RG * 16 * HIDDEN  # weight bytes in_proj reads
 QP_BYTES = LY.QP_RG * 16 * HIDDEN
@@ -672,7 +672,7 @@ def test_out_proj_and_combine(kind, src, ks, S):
 
 # ---------------------------------------------------------------- MTP draft decode widths
 @needs_gpu
-@pytest.mark.parametrize("R_", [1, 2])
+@pytest.mark.parametrize("R_", [1, 2, 3, 4])
 def test_draft_decode_rows(R_):
     """An MTP draft decode launch (R requests x 1 token): the QSA layer's projection
     without the indexer (it reuses the draft extend's selection) and o_proj +
@@ -863,7 +863,9 @@ class _OracleStage:
 
 
 @needs_gpu
-@pytest.mark.parametrize("fixture", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize(
+    "fixture", ["r1", "r2", "r3", "r4"], ids=["R1", "R2", "R3", "R4"]
+)
 @pytest.mark.parametrize(
     "step_kind,layer", list(ORACLE), ids=[f"{k}{i}" for k, i in ORACLE]
 )

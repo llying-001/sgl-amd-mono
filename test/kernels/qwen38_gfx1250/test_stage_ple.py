@@ -292,14 +292,18 @@ def test_ple_model_is_sglangs(R, pad):
         assert bool((win.view(rig.S, -1)[inv].float() == 0).all())
 
 
-@pytest.mark.parametrize("R,pad", [(1, ()), (2, ()), (2, (1,)), (2, (0,))])
+@pytest.mark.parametrize(
+    "R,pad", [(1, ()), (2, ()), (2, (1,)), (2, (0,)), (3, ()), (4, (2,))]
+)
 def test_ple_block_matches_sglang(R, pad):
     """``stage_ple_proj`` + ``stage_ple_apply`` as launch 1 runs them."""
     _block_case(R, pad)
 
 
 @pytest.mark.parametrize("red", ["late4", "late8"])
-@pytest.mark.parametrize("R,pad", [(1, ()), (2, ()), (2, (1,)), (2, (0,))])
+@pytest.mark.parametrize(
+    "R,pad", [(1, ()), (2, ()), (2, (1,)), (2, (0,)), (3, ()), (4, (2,))]
+)
 def test_ple_block_late_reducer_matches_sglang(R, pad, red):
     """``stage_ple_apply(red="late4" / "late8")``: the reducer that issues its value
     pairs early (written while the GPUs were paused: first run after the repair)."""
@@ -353,7 +357,7 @@ def host_tag(step):
     return LY.launch_tag(step, 0)
 
 
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4])
 def test_ple_apply_on_sglangs_projections(R):
     """``stage_ple_apply`` alone on SGLang's own key / value projections (published by
     the host): the PLE after the GEMMs against SGLang's."""
@@ -382,7 +386,9 @@ ROW_ERR = 2.0**-7
 KV_SAME, H_SAME, WIN_SAME = 0.98, 0.99, 0.995
 
 
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["S4", "S8"])
+@pytest.mark.parametrize(
+    "name", ["r1", "r2", "r3", "r4"], ids=["S4", "S8", "S12", "S16"]
+)
 def test_ple_against_sglangs_forward(name, fixture_of):
     """B2's fixtures: verify steps SGLang itself ran on the tiny model. The launch
     gets SGLang's n-gram embedding, its streams after layer 0 and its pools; its

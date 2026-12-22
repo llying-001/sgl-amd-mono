@@ -72,9 +72,11 @@ CASES = [
     ("s8_two_requests", 2, 4, [4096 + 5, 77], dict(mrope=True)),
     ("s8_text", 2, 4, [64, 131073], {}),
     ("s8_pad", 2, 4, [1234, 1], dict(npad=1, mrope=True)),
+    ("s12_three_phases", 3, 4, [4097, 100002, 79], dict(mrope=True)),
     ("s16_pad2", 4, 4, [900, 33, 1, 1], dict(npad=2)),
     ("s32", 8, 4, [64 * i + 3 + i for i in range(8)], dict(mrope=True)),
     ("draft_group", 2, 1, [4099, 515], dict(mrope=True)),  # one row completes a group
+    ("draft_group4", 4, 1, [4099, 515, 1026, 71], dict(mrope=True)),
     ("draft_no_group", 2, 1, [4096, 514], {}),  # no group completes
     ("draft_no_indexer", 2, 1, [4099, 514], dict(index=False)),
 ]
@@ -93,7 +95,7 @@ def test_task_map():
         P.PLACE._replace(idx_wpc=16),
         P.PLACE._replace(idx_base=40, idx_wpc=1),
     ):
-        for nreq in (1, 2, 4, 8):
+        for nreq in (1, 2, 3, 4, 8):
             S = 4 * nreq
             if place.idx_base == 40 and nreq > 2:
                 with pytest.raises(AssertionError):
@@ -310,7 +312,9 @@ def _oracle_check(bench, reports, state):
 
 @gpu
 @pytest.mark.parametrize("kind", ["verify", "draft_extend", "draft_decode"])
-@pytest.mark.parametrize("name", ["r1", "r2", "r1s"], ids=["S4", "S8", "S4short"])
+@pytest.mark.parametrize(
+    "name", ["r1", "r2", "r1s", "r3", "r4"], ids=["S4", "S8", "S4short", "S12", "S16"]
+)
 def test_oracle_eager(env, fixture_of, name, kind):
     """The stage on forwards SGLang ran: every output and state write is SGLang's."""
     R, C, dev, _ = env
@@ -333,7 +337,9 @@ def test_oracle_eager(env, fixture_of, name, kind):
 
 @gpu
 @pytest.mark.parametrize("kind", ["verify", "draft_extend", "draft_decode"])
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["S4", "S8"])
+@pytest.mark.parametrize(
+    "name", ["r1", "r2", "r3", "r4"], ids=["S4", "S8", "S12", "S16"]
+)
 def test_oracle_graph_replay(env, fixture_of, name, kind):
     """A captured graph replayed over consecutive recorded steps (the pools, the batch
     and ``qp`` change in place between replays)."""

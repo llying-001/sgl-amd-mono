@@ -58,6 +58,8 @@ CASES = [
     ("S8-1500+40", [1500, 40], 0, False, 1.0),
     ("S8-3001+pad", [3001], 1, False, 1.0),
     ("S8-7+pad", [7], 1, False, 1.0),
+    ("S12-100k+8130+40", [100000, 8130, 40], 0, False, 1.0),
+    ("S16-100k+8131+1500+pad", [100000, 8131, 1500], 1, True, 1.0),
 ]
 
 _launches = {}
@@ -145,7 +147,7 @@ def test_og_matches_the_references_eager_and_in_a_graph(
 # ---------------------------------------------------------------- SGLang's recorded steps (B2's fixtures and oracle)
 ORACLE = [
     (name, kind)
-    for name in ("r1", "r2")
+    for name in ("r1", "r2", "r3", "r4")
     for kind in ("verify", "draft_extend", "draft_decode")
 ]
 
