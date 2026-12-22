@@ -144,6 +144,7 @@ GATE_SLOT = LY.MIX_KSPLIT - 1  # slot 9 of ``injp`` (the gate) and of ``mixd`` (
 RSTD_PAIR = HC_LOWRANK // 2  # first rstd pair of a row in ``mixd`` slot 9
 B_AHEAD = 6  # WMMA B operands read from LDS ahead of their WMMA (8 VGPRs each)
 HN_CHUNK = 10  # H quads a thread polls and norms a round (S <= 8: all of them)
+HN_LIVE = 15  # ... and two rounds together: LLVM has a round's loads out before the last stores
 TT_CHUNK = 5  # values (two loads each) a thread sums a poll round (S <= 8: all of them)
 UP_TASKS = -(-UP_GROUPS // WAVES)  # up tasks of a site: 16 wave tasks each
 LINE = 128  # bytes of an L2 line
@@ -288,6 +289,12 @@ def _norm_pair(h0, h1, w0, w1, r):
 
 
 # ====================================================================== down
+def hn_chunk(S: int) -> int:
+    """H quads a thread polls and norms a round in a launch of S rows."""
+    ni = -(-S * Q_WAVE // WAVE)
+    return min(ni, HN_CHUNK) if ni <= HN_LIVE else HN_LIVE // 2
+
+
 def _hn_items(c, i0, i1):
     """The H quads of rounds [i0, i1) of the down staging: lane -> (ok, row, quad of
     the branch) of round i. A wave stages the K range it multiplies itself (its 5
@@ -358,14 +365,14 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
     it multiplies: no barrier after it), and RSTD for that branch (with a barrier:
     a wave norms every row). "mb" / "global" sources: ONE poll round for the
     branch's sum-of-squares partials (a wave a row, a lane two partials a load) and
-    the wave's part of H (a lane 4 elements a load; rounds past ``HN_CHUNK`` in
+    the wave's part of H (a lane 4 elements a load; rounds past ``hn_chunk`` in
     further polls, so the registers they hold stay bounded); "embed": the
     embedding rows. The tasks of row tile 0 publish rstd."""
     S = c.S
     kind = src[0]
     k0 = br * KSL
     ni = (S * Q_WAVE + WAVE - 1) // WAVE
-    n0 = min(ni, HN_CHUNK)
+    n0 = hn_chunk(S)
     items = _hn_items(c, 0, n0)
     # the norm weights of the thread's elements are requested before the poll
     wns = _hn_wn(r_wn, k0, items)
@@ -434,8 +441,8 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
                 mixd, (GATE_SLOT * S + c.tid) * HC_LOWRANK + RSTD_PAIR + br, rv, False
             )
     _hn_store(c, g, kind, br, items, hvs, wns)
-    for i0 in range_constexpr(n0, ni, HN_CHUNK):
-        more = _hn_items(c, i0, min(i0 + HN_CHUNK, ni))
+    for i0 in range_constexpr(n0, ni, n0):
+        more = _hn_items(c, i0, min(i0 + n0, ni))
         wn2 = _hn_wn(r_wn, k0, more)
         _hn_store(c, g, kind, br, more, _hn_fetch(c, src, k0, more), wn2)
 

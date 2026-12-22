@@ -1870,6 +1870,9 @@ def h_quads(c, src, tq):
     return [w.bitcast(fx.BFloat16).to(fx.Float32) for w in ws]
 
 
+EMB_ROWS = 8  # rows ``src_rstd`` sums at once: a register a row and wave
+
+
 @flyc.jit
 def src_rstd(c, src, rstd_off):
     """LDS [S][4] f32 at word ``rstd_off`` := rsqrt(mean(H[t, branch b]^2) + eps) of
@@ -1893,7 +1896,13 @@ def src_rstd(c, src, rstd_off):
                 ss = hv[0] * hv[0] + hv[1] * hv[1] + hv[2] * hv[2] + hv[3] * hv[3]
                 acc = acc + (q < nq).select(ss, fx.Float32(0.0))
             vals.append(acc)
-        tots = c.block_sums(vals)
+        tots = []
+        for t in range_constexpr(0, S, EMB_ROWS):
+            tots += c.block_sums(vals[t : t + EMB_ROWS])
+            if const_expr(S > EMB_ROWS):
+                # summed here: LLVM sinks the sums into the branch below, and every wave
+                # sum of every row stays in a register until then
+                pin(tots[t:])
         if c.tid < 4 * S:
             tsel = tots[0]
             for t in range_constexpr(1, S):
