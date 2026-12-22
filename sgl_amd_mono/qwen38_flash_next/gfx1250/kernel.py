@@ -101,7 +101,9 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     out_proj takes the top slots of the dies, past the core's CTAs where a die has room for
     both. The MoE mixer's down tasks sit on the CTAs of die 0 that out_proj leaves idle, with
     as many row tiles each as that takes: their weights are there when the streams arrive
-    (the default placement if they do not fit). The attention mixer keeps the default. Its up
+    (the default placement if they do not fit). The router's tiles follow the MoE mixer's up
+    tasks: CTAs without a mixer task ask for their router weights while the mixer runs, one
+    with an up task would ask only after it. The attention mixer keeps the default. Its up
     tasks publish the last of in_proj's input: their CTAs enter it late, with no weights in
     flight, and take one tile each. The QSA prep's index tasks and q / k / v tasks sit on the
     top slots of the dies, which take no index-scoring item (``qsa_index.IndexPlace``), below
@@ -111,19 +113,19 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     out = out_proj_base(kind)
     tiles = down_tiles(S, idle)
     past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
-    late = (
-        down_tasks(),
-        UP_TASKS,
-        1,
-    )  # the attention mixer's up tasks, behind its down tasks
+    mix_m, router = MixPlace(0), 0
+    if tiles:
+        mix_m, router = MixPlace(past, out, tiles), out + UP_TASKS
+    # the attention mixer's up tasks, behind its down tasks: one in_proj tile each
+    late = (down_tasks(), UP_TASKS, 1)
     place = LaunchPlace(
         mix_a=MixPlace(0),
-        mix_m=MixPlace(past, out, tiles) if tiles else MixPlace(0),
+        mix_m=mix_m,
         in_proj="hv",
         core=0,
         core_mode="spread" if units_per_cta(R) == 1 else "bid",
         out=out,
-        router=0,
+        router=router,
         prep=PrepPlace(idx_base=224, qkv_base=104) if S <= 4 else PREP_PLACE,
         ip_late=(0, (late,)),
     )

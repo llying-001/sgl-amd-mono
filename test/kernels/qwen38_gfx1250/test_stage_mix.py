@@ -81,8 +81,9 @@ def test_task_map(S, inject, tiles):
 @pytest.mark.parametrize("kind", ["gdn", "qsa"])
 @pytest.mark.parametrize("R_", [1, 2, 8])
 def test_launch_placement(kind, R_):
-    """The launch's sites: every site on one die, a CTA one task at most, and the MoE
-    site's down tasks on CTAs without an out_proj tile."""
+    """The launch's sites: every site on one die, a CTA one task at most, the MoE site's
+    down tasks on CTAs without an out_proj tile, and the router's tiles on CTAs of that die
+    without a task of the MoE site."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
@@ -98,6 +99,9 @@ def test_launch_placement(kind, R_):
         assert len({LY.die_of(b) for b in down | up}) == 1
     out = {proj.out_proj_cta(rg, at.out) for rg in range(LY.OUT_RG)}
     assert not down & out
+    router = {LY.task_cta(k, at.router, "die") for k in range(LY.ROUTER_RG)}
+    assert not router & (down | up)
+    assert len({LY.die_of(b) for b in router | down}) == 1
 
 
 def test_down_tiles_boundary():
