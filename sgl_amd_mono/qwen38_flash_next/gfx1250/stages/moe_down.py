@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MoE expert down projection, routed sum and hyper-connection combine of a gfx1250 launch (``stage_down``,
-work package S5).
+"""MoE expert down projection, routed sum and hyper-connection combine of a gfx1250 launch (``stage_down``).
 
 Numerics are stock SGLang's on gfx1250 (aiter's A8W4 grouped MoE + ``moe_gather_reduce`` + ``hc_combine``):
 
@@ -15,11 +14,25 @@ Numerics are stock SGLang's on gfx1250 (aiter's A8W4 grouped MoE + ``moe_gather_
   for bit aiter's ``moe_gather_reduce``;
 * combine: ``h2[t, b] = bf16(h1[t, b] + a[t, b] * y[t])`` (``hc_combine.cuh``: fp32, the multiply-add
   contracted), plus the per-(row, branch) sum-of-squares partials of the new streams. The gate
-  ``a = 2 / (1 + exp(-inject logit / 4))`` is the mixer's: slot ``GATE_SLOT`` of ``m.injp`` (S1's layout: its
-  reducer sums the inject partials and publishes the gate, ``stages/mix.py``).
+  ``a = 2 / (1 + exp(-inject logit / 4))`` is the mixer's: slot ``GATE_SLOT`` of ``m.injp`` (``stages/mix.py`` sums
+  the inject partials and publishes the gate).
 
-Task map (all 256 CTAs co-resident; ``bid % 8`` is the XCD, XCDs {0, 5, 6, 7} / {1, 2, 3, 4} are the two
-cache dies). Each die owns half of the output channels: die d computes
+Two task maps (all 256 CTAs co-resident; ``bid % 8`` is the XCD, XCDs {0, 5, 6, 7} / {1, 2, 3, 4} are the two
+cache dies). In both a die writes one half of the output channels, so no cache line of the streams or of their
+partials is written from both dies (such a line arrives late at CTAs that already poll it).
+
+**Whole tiles** (``whole_tiles``: S <= 4). A CTA computes and combines 16-channel output tiles of one row: all 11
+of the row's experts for each tile, so the ordered sum needs no hand-off between CTAs.
+
+* ``256 // S`` CTAs a row, 2 or 3 tiles a CTA at S = 4 (``tile_split``, ``tiles_of``). Rows of a step share few
+  experts at S <= 4, so a tile a (row, expert) reads hardly more than a tile a slot.
+* wave w < 11 has rank w: it stages the row's record of that rank through its own LDS rows (no CTA barrier) and
+  multiplies it with the rank's weights of every tile (5 chunks, one WMMA column); the bf16 outputs go to LDS.
+* one barrier; then a wave a tile (``CMB_WAVE0`` ..) sums the 11 ranks in order and publishes the combined streams.
+* the weights are in flight before the stage starts: ``moe_gu.stage_gate_up`` has issued them (``rank_issue``;
+  ``moe_state``: "down"), or, with the stage alone in a test launch, the stage issues them itself.
+
+**Shared slots** (more rows). Each die owns half of the output channels: die d computes
 output super-rows (32 channels) [40 d, 40 d + 40) of **every** expert slot and combines those channels. So each
 die streams half of every expert (the stream is balanced over both dies and all their CTAs), and the combine of
 a channel polls only partials produced on its own die.
@@ -40,18 +53,19 @@ a channel polls only partials produced on its own die.
 * combine task (16-channel tile ``rg``) on the die's CTAs c < 80 after their down tasks: wave = row, lane =
   (branch, channel pair); it polls the row's 11 partial words, the residual word and the branch's gate.
 
-Interfaces: ``mid`` and the LDS route tables are S4's (``stages/moe_route.py``; the constants here
-mirror ``stages/moe_route.py`` until the branches are merged); ``h1``, ``m.injp``, ``dpart``, ``h2``, ``h2ssq``
-are ``layout.scratch_layout`` regions. ``dpart`` holds the per-(row, rank) bf16 down outputs super-row-major:
-pair ``dp_pair(S, rg, t, rk) + j`` = (bf16(out[16 rg + 2 j]), bf16(out[16 rg + 2 j + 1])) of row t's rank rk.
+Interfaces: ``mid`` and the LDS route tables are ``stages/moe_route.py``'s; ``h1``, ``m.injp``, ``dpart``, ``h2``,
+``h2ssq`` are ``layout.scratch_layout`` regions. ``dpart`` (shared slots; whole tiles: a test's ``tap``)
+holds the per-(row, rank) bf16 down outputs super-row-major: pair ``dp_pair(S, rg, t, rk) + j`` =
+(bf16(out[16 rg + 2 j]), bf16(out[16 rg + 2 j + 1])) of row t's rank rk.
 
-Context: B1's ``base.Ctx``. LDS: S4's route tables at ``c.M.PERS`` (``moe_route.RouteLayout``; the combine
-reads ``TOPW`` until the stage returns), this stage's staging area (``down_lds_words(S)`` words: B scale
+Context: ``base.Ctx``. LDS: the route tables at ``c.M.PERS`` (``moe_route.RouteLayout``; the combine reads
+``TOPW`` until the stage returns), this stage's staging area (``down_lds_words(S)`` words: B scale
 dwords, B code words) in the top of the work area, ``[M.PERS - down_lds_words(S), M.PERS)``: clear of the
 gate/up stage's rows at ``M.ACT``, written only between the stage's entry and its barrier.
 
 Launch API: ``plan = down_plan(c, layer, out_global)`` once the route tables are in LDS (right after ``route``:
-its scalar loads then complete ahead of the stage), ``stage_down(c, layer, h1_src, out_global, plan=plan)``.
+its scalar loads then complete ahead of the stage; shared slots only), ``stage_down(c, layer, h1_src, out_global,
+plan=plan)``.
 """
 
 import flydsl.compiler as flyc
@@ -65,9 +79,12 @@ from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     bf2_f32,
+    fresh,
     global_load,
     lane_gather,
+    read_lane_i32,
     rsrc,
     uniform,
     xred,
@@ -76,7 +93,15 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.common.sync import MASK_OOB, _spin
 
 from .. import layout as LY
-from ..config import HC, HC_DIM, HIDDEN, MOE_INTER, N_EXPERTS, TOPK
+from ..config import HC, HC_DIM, HIDDEN, MOE_INTER, TOPK
+from .moe_route import (
+    MID_CODE,
+    MID_DW,
+    MID_SCALE,
+    RouteLayout,
+    max_slots,
+    moe_state,
+)
 
 WAVE = THREADS // WAVES
 assert (BLOCKS, THREADS, WAVE) == (256, 512, 32), (BLOCKS, THREADS, WAVE)
@@ -108,22 +133,17 @@ NRG = HIDDEN // 16  # 160 combine tiles (= the sum-of-squares partials a (row, b
 CMB_CTAS = NRG // 2  # 80 a die
 DP_PAIRS = HIDDEN // 2  # 1280 bf16 pairs of a (row, rank) in ``dpart``
 DP_TILE = 8  # pairs of a (tile, row, rank): the 16 channels of a combine tile, one 64 B cache line
-# S4's ``mid`` record (moe_route.MID_*): pairs 0..159 code dwords, 160..179 one E8M0 scale a 32-channel block,
-# pre-shifted to its byte of the chunk's scale dword; record p = t * 11 + rank at pair p * 184
-MID_CODE, MID_SCALE, MID_DW = 160, 20, 184
+# a ``mid`` record: pairs 0..159 code dwords, 160..179 one E8M0 scale a 32-channel block, pre-shifted to its byte
+# of the chunk's scale dword; record p = t * 11 + rank at pair p * MID_DW
 MID_U = (MID_CODE + MID_SCALE) // 2  # two-pair loads a record
 P_DN, P_DN_S, G_HOUT_SSQ = LY.P_DN, LY.P_DN_S, LY.G_HOUT_SSQ
 MIX_KSPLIT = LY.MIX_KSPLIT
 GATE_SLOT = (
     MIX_KSPLIT - 1
-)  # the ``m.injp`` slot that carries the combine gate [S][4] (S1)
+)  # the ``m.injp`` slot that carries the combine gate [S][4]
 NPART = LY.NPART
 assert NPART == NRG and NPAIR == TOPK + 1
 TL0 = 8  # this stage's timeline marks: TL0 .. TL0 + 5
-
-
-def max_slots(S):
-    return min(TOPK * S, N_EXPERTS) + 1
 
 
 # The shared expert as S one-row task slots: every row is routed to it, so a task of the plain shared slot
@@ -139,23 +159,6 @@ def task_slots(ns, S):
     """Slots the down tasks run over for a step of ``ns`` route slots (ints or traced values): the routed
     experts' slots 0 .. ns - 2, then the shared expert's (one a row when ``VSHARED``)."""
     return ns - 1 + S if VSHARED else ns
-
-
-class RouteLayout:
-    """Word offsets (from the route base) of S4's LDS route tables (``moe_route.RouteLayout``)."""
-
-    def __init__(self, S):
-        rows = N_EXPERTS + 16
-        self.NS_MAX = max_slots(S)
-        self.NSV = 0
-        self.SHG = 16
-        self.TOPI = 48
-        self.TOPW = self.TOPI + 16 * S
-        self.SLOT_E = self.TOPW + 16 * S
-        self.SLOT_OF = self.SLOT_E + rows
-        self.PRK = self.SLOT_OF + rows  # int8 [NS_MAX][PRK_STRIDE]
-        self.PRK_STRIDE = (S + 3) // 4 * 4
-        self.words = self.PRK + self.NS_MAX * self.PRK_STRIDE // 4
 
 
 def down_rounds(S):
@@ -179,7 +182,7 @@ def _lds_map(S):
     [slot][16 NCT row slots][ROW_WORDS]. A ``ds_load_b128`` of a WMMA B operand reads 16 rows at once: they
     must sit on different LDS banks, so a row has its own slot for every column of the tile (columns >= S
     read their own, never written slot instead of being clamped to row S - 1: such lanes would all hit one
-    address) and the stride is not a multiple of 32 dwords (S4's finding, B1's ``act_stride8``)."""
+    address) and the stride is not a multiple of 32 dwords."""
     nsl = down_nsl(S)
     return 0, nsl * KCH * WAVE
 
@@ -365,6 +368,12 @@ def _udiv(x, d):
     return fx.Int32(fx.Uint32(x) // d)
 
 
+def down_ptrs(c, layer):
+    """The layer's w2 / w2-scale base addresses (``moe_gu.gu_ptrs`` loaded them, unless the stage is alone)."""
+    ptrs = moe_state(c).get(("ptrs", layer))
+    return ptrs[2:] if ptrs else (c.ptr(layer, P_DN), c.ptr(layer, P_DN_S))
+
+
 def down_plan(c, layer, out_global=False):
     """The stage's wave-uniform plan (scalar registers): the step's slots, this wave's die tasks
     [k_lo, k_hi), the CTA's die tasks [c_lo, c_hi) and first slot, the pointers the stage reads through
@@ -378,6 +387,7 @@ def down_plan(c, layer, out_global=False):
     cl = c.dslot & (DIE_CTAS - 1)
     gw = cl * WAVES + c.wave
     c_lo = (cl * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4)
+    dn, dns = down_ptrs(c, layer)
     P = {
         "ns": ns,
         "cl": cl,
@@ -386,17 +396,17 @@ def down_plan(c, layer, out_global=False):
         "c_lo": c_lo,
         "c_hi": ((cl + 1) * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4),
         "s_lo": _udiv(c_lo, SRD),
-        "dn": c.ptr(layer, P_DN),
-        "dns": c.ptr(layer, P_DN_S),
+        "dn": dn,
+        "dns": dns,
         "hs": c.gptr(G_HOUT_SSQ) if out_global else None,
     }
     for v in (P["dn"], P["dns"], P["hs"], c.tag):
         if v is not None:
-            _pin_s(v)
+            pin_s(v)
     return P
 
 
-def _pin_s(v):
+def pin_s(v):
     """A side-effecting use of a wave-uniform scalar: the scalar load behind it completes here."""
     llvm.InlineAsmOp(None, [as_ir_value(v)], "", "r", has_side_effects=True)
 
@@ -669,25 +679,34 @@ def _first_tasks(c, P, mid, dpart, XQ, XS, st0, first, l0):
             _down_task(c, P, dpart, XQ, XS, l0)
 
 
-@flyc.jit
-def stage_down(c, layer, h1_src, out_global, after_issue=None, plan=None):
+def stage_down(c, layer, h1_src, out_global, after_issue=None, plan=None, tap=False):
     """The layer's MoE down projection for the step's expert slots, the routed sum and the combine into the
-    residual streams: ``mid`` (gate/up stage) + route tables (LDS) + ``h1`` + ``m.injp`` -> ``dpart``
-    (per-(row, rank) bf16 down outputs), ``h2`` (bf16 pairs [S][10240]), ``h2ssq`` (f32 [(t, b)][160]);
-    ``out_global``: also the launch's ``h_out`` and its sum-of-squares partials. ``h1_src``: the ``h1`` mailbox
-    address (or B1's ``("mb", addr, ...)`` source tuple). ``plan``: a ``down_plan`` the launch took earlier (default: taken here). Test builds:
-    ``after_issue(c)`` runs in every wave once the loads it issues ahead are out (a
-    test's producer feeding ``mid`` from inside the launch).
+    residual streams: ``mid`` (gate/up stage) + route tables (LDS) + ``h1`` + ``m.injp`` -> ``h2`` (bf16
+    pairs [S][10240]), ``h2ssq`` (f32 [(t, b)][160]); ``out_global``: also the launch's ``h_out`` and its
+    sum-of-squares partials. ``h1_src``: the ``h1`` mailbox's address or its ``("mb", addr, ...)`` source tuple.
+    ``plan`` (shared slots): a ``down_plan`` the launch took earlier (default: taken here).
+
+    Test builds: ``after_issue(c)`` runs in every wave once the loads it issues ahead are out (a test's producer
+    feeding ``mid`` from inside the launch); ``tap``: the per-(row, rank) bf16 down outputs go to ``dpart`` on whole
+    tiles too (on shared slots they are the hand-off to the combine)."""
+    assert not isinstance(h1_src, tuple) or h1_src[0] == "mb", h1_src[0]
+    h1_src = h1_src[1] if isinstance(h1_src, tuple) else h1_src
+    if whole_tiles(c.S):
+        _down_whole(c, layer, h1_src, out_global, after_issue, tap)
+    else:
+        _down_shared(c, layer, h1_src, out_global, after_issue, plan)
+
+
+@flyc.jit
+def _down_shared(c, layer, h1_src, out_global, after_issue, plan):
+    """``stage_down`` on shared slots.
 
     A wave executes only the parts it has work in (a wave's instruction rate is a quarter of a SIMD's when all
-    16 waves of a CTA run, about 5500 instructions a us a CTA): a wave without a task issues and computes
+    16 waves of a CTA run): a wave without a task issues and computes
     nothing, a wave whose (slot, row) is not routed skips the staging, and only the waves of rows t < S run
     the combine. Order in a wave: the staging poll's first loads, the weights of its first two tasks (both
     before anything is waited for), the staging, the tasks."""
     S = c.S
-    # B1's residual-source tuple of a mailbox, or the mailbox address
-    assert not isinstance(h1_src, tuple) or h1_src[0] == "mb", h1_src[0]
-    h1_src = h1_src[1] if isinstance(h1_src, tuple) else h1_src
     # the staging area: the top of the work area, clear of the gate/up stage's rows (which start at M.ACT), so
     # a wave may enter this stage while other waves of its CTA are still in gate/up
     lds0 = (c.M.PERS - down_lds_words(S)) // 16 * 16
@@ -733,11 +752,9 @@ def _combine_row(c, layer, h1_src, hout_ssq, rg, t):
     One poll, five pairs a lane: lane (b, p) takes the row's down words of ranks b, b + 4, b + 8 (pair p), its
     residual word and its branch's gate; the lanes then gather the down words they need from their wave
     (``ds_bpermute``)."""
-    S, tag = c.S, c.tag
+    S = c.S
     rl = RouteLayout(S)
     dpart = c.mb(layer, "dpart")
-    h2 = c.mb(layer, "h2")
-    h2ssq = c.mb(layer, "h2ssq")
     injp = c.mb(layer, "m.injp")
     b = c.lane // 8
     p = c.lane % 8
@@ -774,9 +791,20 @@ def _combine_row(c, layer, h1_src, hout_ssq, rg, t):
         .bitcast(fx.Int32)[0]
     )
     yw = lane_gather(yw, p)
-    y0, y1 = bf2_f32(yw)
     gate = cg[ND + 1][0].bitcast(fx.Float32)
-    r0, r1 = bf2_f32(cg[ND][0])
+    _publish_row(c, layer, hout_ssq, rg, t, hidx, yw, cg[ND][0], gate)
+
+
+@flyc.jit
+def _publish_row(c, layer, hout_ssq, rg, t, hidx, yw, hw, gate):
+    """Row ``t``'s 16-channel tile ``rg`` of the new streams: lane (branch b, channel pair p) has the routed sum's
+    bf16 pair ``yw``, its residual word ``hw`` (stream pair ``hidx``) and its branch's gate -> ``h2`` and ``h2ssq``;
+    ``hout_ssq`` (the launch's last layer): also ``h_out`` and its partials."""
+    tag = c.tag
+    h2, h2ssq = c.mb(layer, "h2"), c.mb(layer, "h2ssq")
+    b, p = c.lane // 8, c.lane % 8
+    y0, y1 = bf2_f32(yw)
+    r0, r1 = bf2_f32(hw)
     ow = (
         fx.Vector.from_elements(
             [fmath.fma(gate, y0, r0), fmath.fma(gate, y1, r1)], fx.Float32
@@ -815,3 +843,252 @@ def _combine_row(c, layer, h1_src, hout_ssq, rg, t):
         bo.buffer_store(ow, rsrc(c.h_out), hidx)
         if p == 0:
             bo.buffer_store(ss.bitcast(fx.Int32), rsrc(hout_ssq), sidx)
+
+
+# ================================================================ whole tiles
+CMB_WAVE0 = 13  # the first of the waves that combine, a wave a tile (gate/up's first pairs: no down weights)
+
+
+def tile_split(S):
+    """(CTAs a row, output tiles a CTA has at least, at most)."""
+    cpr = BLOCKS // S // 8 * 8  # every XCD alike
+    return cpr, NRG // cpr, -(-NRG // cpr)
+
+
+def whole_tiles(S):
+    """Whether ``stage_down`` takes the whole-tiles map: a wave holds its rank's weights of every tile of the CTA
+    (45 VGPRs a tile) and there is a wave a tile to combine."""
+    return tile_split(S)[2] <= WAVES - CMB_WAVE0
+
+
+def tiles_of(bid, S):
+    """Host mirror of ``_tiles``: (row, first tile, tiles) of a CTA; no tiles past the rows."""
+    cpr = tile_split(S)[0]
+    t, k = divmod(bid, cpr)
+    die, slot = die_of(bid)
+    j = die * (cpr // 2) + k // 8 * 4 + (slot + k // 16) % 4
+    lo, hi = -(-j * NRG // cpr), -(-(j + 1) * NRG // cpr)
+    return (t, lo, hi - lo) if t < S else (S - 1, 0, 0)
+
+
+def _tiles(c):
+    """(row, first output tile, tiles) of this CTA. A die has one half of the row's tiles, in order; the CTAs with
+    one tile more alternate over the XCDs."""
+    cpr = tile_split(c.S)[0]
+    t = _udiv(c.bid, cpr)
+    k = c.bid - t * cpr
+    j = c.die * (cpr // 2) + (k >> 3) * 4 + ((c.dslot + (k >> 4)) & 3)
+    lo = _udiv(j * NRG + cpr - 1, cpr)
+    n = _udiv((j + 1) * NRG + cpr - 1, cpr) - lo
+    return fx.min(t, fx.Int32(c.S - 1)), lo, (t < c.S).select(n, fx.Int32(0))
+
+
+def lane_off(c):
+    """This lane's word offsets in a tile's weights / scale dwords (opaque and small: ``moe_gu.gu_lane_off``)."""
+    return (
+        fresh(c.m * 4 + c.h * 64) & 0x1FFFFFFF,
+        fresh(c.m) & 0x1FFFFFFF,
+    )
+
+
+def no_weights(S):
+    """[tile] undefined weights (A operands, scale dwords a chunk): what a wave without a rank carries."""
+
+    def v8():
+        return fx.Vector(llvm.PoisonOp(T.vec(8, T.i32)).result)
+
+    def v1():
+        return fx.Int32(llvm.PoisonOp(T.i32).result)
+
+    chunks = range(KCH)
+    return [
+        ([v8() for _ in chunks], [v1() for _ in chunks])
+        for _ in range(tile_split(S)[2])
+    ]
+
+
+@flyc.jit
+def lds_wait(c, at, n):
+    """Wave-uniform: until the counter at LDS words ``at`` .. + 31 (a copy a lane) has reached ``n``."""
+    p = fx.Int32(llvm.ptrtoint(T.i32, (c.xi + (at + c.lane)).llvm_ptr))
+
+    def load():  # opaque: LLVM would move the load out of the loop
+        asm = "ds_load_b32 $0, $1\n\ts_wait_dscnt 0"
+        v = llvm.inline_asm(T.i32, [p.ir_value()], asm, "=&v,v", has_side_effects=True)
+        return uniform(fx.Int32(v))
+
+    v = load()
+    while v < n:
+        rocdl.s_sleep(4)
+        v = load()
+
+
+@flyc.jit
+def rank_issue(c, layer, g0, g1, ws, off):
+    """Wave w < 11: the weights of rank w's expert for the CTA's tiles g0 .. g1 - 1, in flight (a tile the CTA does
+    not have reads a zero-size buffer). ``ws``: ``no_weights`` or an earlier call's result; returned with those
+    tiles filled in. The route tables' TOPI has to be in LDS."""
+    t, lo, n = _tiles(c)
+    dn, dns = down_ptrs(c, layer)
+    ws = list(ws)
+    if const_expr(g1 > g0):
+        if (c.wave < NPAIR) & (n > g0):
+            top = c.M.PERS + RouteLayout(c.S).TOPI + t * 16
+            e = uniform(fx.ptr_load(c.xi + (top + c.wave)))
+            for g in range_constexpr(g0, g1):
+                nb = (n > g).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+                rg = lo + g
+                wb = dn + fx.Int64(e) * DN_BYTES + fx.Int64(rg) * (TILE_WORDS * 4)
+                # two tiles share a super-row's scale dwords, 16 lanes each
+                sr = (rg >> 1) * (SR_SWORDS * 4) + (rg & 1) * 64
+                sb = dns + fx.Int64(e) * DN_SBYTES + fx.Int64(sr)
+                ws[g] = _tile_loads(rsrc(wb, nb), rsrc(sb, nb), off)
+    return ws
+
+
+def _tile_loads(rw, rs, off):
+    """A tile's 5 chunks: ([A operands], [scale dwords])."""
+
+    def ld(r, i, n):
+        return bo.buffer_load(r, i, vec_width=n, dtype=T.i32, cache_modifier=CM_NT)
+
+    sa = [fx.Int32(ld(rs, off[1] + kc * 32, 1)) for kc in range(KCH)]
+    a = [
+        _cat([fx.Vector(ld(rw, off[0] + kc * 256 + q * 128, 4)) for q in range(2)])
+        for kc in range(KCH)
+    ]
+    return a, sa
+
+
+@flyc.jit
+def _rank_record(c, mid, t, at):
+    """Wave w: the pairs of row ``t``'s record of rank w into this wave's LDS words ``at`` .. (code words, then the
+    chunks' scale dwords), readable by this wave when it returns."""
+    p8 = _lds_bytes(c.xi)
+    us = [c.lane + WAVE * i for i in range(-(-MID_U // WAVE))]
+    rec = (t * NPAIR + c.wave) * MID_DW
+    got = _poll(c, [(mid, rec + 2 * u, 2, u < MID_U) for u in us])
+    for i in range_constexpr(len(us)):
+        u = us[i]
+        if u < MID_CODE // 2:
+            fx.ptr_store(fx.Vector.from_elements(got[i], fx.Int32), c.xi + (at + 2 * u))
+        if (u >= MID_CODE // 2) & (u < MID_U):
+            b = 2 * u - MID_CODE  # even: the scales of blocks b, b + 1
+            at8 = (at + ROW_WORDS + b // 4) * 4 + b % 4
+            fx.ptr_store(fx.Uint8((got[i][0] >> (8 * (b % 4))) & 0xFF), p8 + at8)
+            fx.ptr_store(
+                fx.Uint8((got[i][1] >> (8 * (b % 4) + 8)) & 0xFF), p8 + (at8 + 1)
+            )
+    rocdl.s_wait_dscnt(0)
+
+
+@flyc.jit
+def _rank_tiles(c, mid, t, n, ws, rec, out):
+    """Wave w: rank w of row ``t`` through its weights ``ws`` of the CTA's ``n`` tiles -> LDS words ``out`` + [tile]
+    [16 ranks][8 bf16 pairs]. The row is column 0 of the WMMAs (lanes 0 and 16); the other columns are not used and
+    their lanes load nothing."""
+    at = rec + c.wave * (ROW_WORDS + 12)
+    _rank_record(c, mid, t, at)
+    quads = [[fx.Vector.filled(4, 0, fx.Int32) for _ in range(4)] for _ in range(KCH)]
+    sb = [fx.Int32(0) for _ in range(KCH)]
+    if c.m == 0:
+        quads = [
+            [
+                fx.Vector(
+                    fx.ptr_load(
+                        c.xi + (at + kc * 32 + c.h * 4 + 8 * q), result_type=_v4i()
+                    )
+                )
+                for q in range(4)
+            ]
+            for kc in range(KCH)
+        ]
+        sb = [fx.ptr_load(c.xi + (at + ROW_WORDS + kc)) for kc in range(KCH)]
+    b = [_cat(q) for q in quads]
+    for g in range_constexpr(len(ws)):
+        if n > g:
+            a, sa = ws[g]
+            acc = fx.Vector.filled(8, 0.0, fx.Float32)
+            for kc in range_constexpr(KCH):
+                acc = _wmma(a[kc], b[kc], acc, sa[kc], sb[kc], 0, 0)
+            _pin([acc])
+            words = fx.Vector(acc).to(fx.BFloat16).bitcast(fx.Int32)
+            if c.m == 0:
+                half = fx.Vector.from_elements([words[e] for e in range(4)], fx.Int32)
+                fx.ptr_store(half, c.xi + (out + (g * 16 + c.wave) * 8 + c.h * 4))
+
+
+@flyc.jit
+def _tap_outputs(c, layer, t, lo, n, out):
+    """A test's: the (row, rank) down outputs to ``dpart`` (``dp_pair``)."""
+    dpart = c.mb(layer, "dpart")
+    put = c.put
+    for i in range_constexpr(-(-tile_split(c.S)[2] * 128 // THREADS)):
+        v = c.tid + THREADS * i
+        g, rk, p = v // 128, (v // 8) % 16, v % 8
+        if (g < n) & (rk < NPAIR):
+            rg = lo + g
+            word = fx.ptr_load(c.xi + (out + v))
+            put(dpart, _dp_pair(c.S, rg >> 1, rg & 1, t, rk) + p, word)
+
+
+@flyc.jit
+def _sum_tile(c, layer, hs, rg, t, hidx, hw, gate, out):
+    """Tile ``rg`` of row ``t`` (its down outputs at LDS words ``out`` + [16 ranks][8]): the sum over the ranks in
+    order, fp32, multiply and add rounded separately (aiter's gather-reduce), and the combine. A lane reads one of
+    the row's weights and all lanes take all 11 from it: 32 lanes that load one LDS word are served one by one."""
+    top = c.M.PERS + RouteLayout(c.S).TOPW + t * 16
+    wl = fx.ptr_load(c.xi + (top + c.lane % 16))
+    ys = [fx.ptr_load(c.xi + (out + r * 8 + c.lane % 8)) for r in range(NPAIR)]
+    y0, y1 = fx.Float32(0.0), fx.Float32(0.0)
+    for r in range_constexpr(NPAIR):
+        wt = read_lane_i32(wl, r).bitcast(fx.Float32)
+        v0, v1 = bf2_f32(ys[r])
+        y0 = y0 + wt * v0
+        y1 = y1 + wt * v1
+    y = fx.Vector.from_elements([y0, y1], fx.Float32)
+    yw = y.to(fx.BFloat16).bitcast(fx.Int32)[0]
+    _publish_row(c, layer, hs, rg, t, hidx, yw, hw, gate)
+
+
+@flyc.jit
+def _down_whole(c, layer, h1_src, out_global, after_issue, tap):
+    """``stage_down`` on whole tiles."""
+    S, wave, lane = c.S, c.wave, c.lane
+    most = tile_split(S)[2]
+    # LDS, the top of the work area: [tile][16 ranks][8] outputs, then a record a rank
+    out = (c.M.PERS - most * 128 - NPAIR * (ROW_WORDS + 12)) // 16 * 16
+    rec = out + most * 128
+    assert RouteLayout(S).words <= c.M.TAIL - c.M.PERS and out >= c.M.ACT
+    mid, injp = c.mb(layer, "mid"), c.mb(layer, "m.injp")
+    hs = c.gptr(G_HOUT_SSQ) if out_global else None
+    if const_expr(hs is not None):
+        pin_s(hs)
+    c.stamp(TL0)
+    t, lo, n = _tiles(c)
+    ws = moe_state(c).get(("down", layer))
+    if const_expr(ws is None):
+        ws = rank_issue(c, layer, 0, most, no_weights(S), lane_off(c))
+    c.stamp(TL0 + 1)
+    if const_expr(after_issue is not None):
+        after_issue(c)
+    g = wave - CMB_WAVE0
+    combines = (g >= 0) & (g < n)
+    b, p = lane // 8, lane % 8
+    hidx = t * (HC_DIM // 2) + b * (HIDDEN // 2) + (lo + g) * 8 + p
+    hw, gate = fx.Int32(0), fx.Int32(0)
+    if (wave < NPAIR) & (n > 0):
+        _rank_tiles(c, mid, t, n, ws, rec, out)
+    if combines:
+        gslot = (GATE_SLOT * S + t) * HC + b
+        got = _poll(c, [(h1_src, hidx, 1, None), (injp, gslot, 1, None)])
+        hw, gate = got[0][0], got[1][0]
+    c.stamp(TL0 + 2)
+    c.barrier()
+    c.stamp(TL0 + 3)
+    if const_expr(tap):
+        _tap_outputs(c, layer, t, lo, n, out)
+    if combines:
+        gt = gate.bitcast(fx.Float32)
+        _sum_tile(c, layer, hs, lo + g, t, hidx, hw, gt, out + g * 128)
+    c.stamp(TL0 + 5)

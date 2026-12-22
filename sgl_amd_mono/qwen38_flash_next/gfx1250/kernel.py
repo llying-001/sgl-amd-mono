@@ -71,7 +71,7 @@ class LaunchPlace(NamedTuple):
     core: int  # base of the GDN core's tasks, and its placement mode
     core_mode: str
     out: int  # die slot base of the 160 out_proj tiles ("spread")
-    router: int  # first of the 33 router CTAs ("bid")
+    router: int  # die slot of the first of the 33 router tiles ("die")
     prep: PrepPlace
     ip_late: Optional[tuple] = None  # in_proj's late CTAs (``stage_in_proj(late=)``)
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MoE expert gate/up stage of the gfx1250 launch (work package S4).
+"""MoE expert gate/up stage of the gfx1250 launch.
 
 For every expert slot of the step (the union of the rows' top-10 + the shared expert) the gate and up
 projections of all S rows, ``silu(g) * u``, requantized to MXFP8 and published for the routed
@@ -20,6 +20,12 @@ has 8 pairs; block task ``i = slot' * 20 + block`` (slot' 0 = the shared expert,
 runs in round ``i // 2048`` on pair ``(i // 256) % 8`` of the CTA at position ``i % 256`` (positions
 0..127 on one cache die, 128..255 on the other, XCDs interleaved). Pad rows (channels 640..767) are
 never read: 1.64 MB + 0.10 MB of scales an expert.
+
+The expert stream runs at the device's memory rate, and so does the down stage's: together they are most of the
+MoE block, so the memory must not idle between them. A wave without a task (more than half of a CTA's at S <= 4)
+loads down weights meanwhile (``down_early``): what some CTAs have more of than others once the CTA's last gate/up
+load is out, the rest behind its ``mid`` records. (Not earlier: a CTA's memory pipeline is first in, first out,
+and records that wait behind weights hold up every consumer.)
 """
 
 import flydsl.compiler as flyc
@@ -30,29 +36,31 @@ from flydsl.expr.typing import T
 
 from .. import layout as LY
 from ..base import CM_NT, WAVES, fresh, rsrc, uniform
+from . import moe_down
 from .moe_route import (
     HIDDEN,
     MID_CODE,
     MID_DW,
     MID_PAIR,
-    SHARED_EXPERT,
+    WAVE,
     X_CHUNKS,
     XQ_STRIDE,
     XS_STRIDE,
-    RouteLayout,
+    all_rank_weights,
     cat,
     e8m0_round_up,
     ld4,
     lds4,
+    max_slots,
     moe_lds,
-    n_slots,
-    pair_rank,
-    route,
-    route_weights,
-    s4_opt,
+    moe_state,
+    ranks,
+    route_ids,
+    row_ranks,
     s4_stamp,
-    s4_state,
-    stage_x,
+    slot_expert,
+    tables,
+    union,
 )
 
 INTER = 640
@@ -68,7 +76,7 @@ TILE_WORDS = 16 * (HIDDEN // 2) // 4  # dwords of a 16-row tile
 SR_SWORDS = HIDDEN // 4  # scale dwords of a super-row
 PAIRS = WAVES // 2  # block tasks a CTA a round
 POSITIONS = 256
-GU_WINDOW = 4  # K chunks in flight a wave (4 x b128 + 1 scale dword each: 8.7 KB); measured best of 4, 6, 8, 10
+GU_WINDOW = 4  # K chunks in flight a wave (4 x b128 + 1 scale dword each: 8.7 KB)
 FLT_MAX = 3.4028234663852886e38
 
 
@@ -125,36 +133,16 @@ def wmma_a8w4(a, b, acc, sa, sb, sel_a, sel_b):
 
 
 def gu_wave_map(c):
-    """(pair, which, stamping wave) of this wave: the pair's two waves are always 2 q and 2 q + 1.
-    "hi" (default): pair 0 = waves 15 / 14, pair 7 = waves 1 / 0 (the waves that rank rows come last);
-    "lo": pair q = waves 2 q + 1 / 2 q; "spread": pairs 0..3 on waves 0-1, 4-5, 8-9, 12-13."""
-    wave = c.wave
-    mode = s4_opt(c, "gu_waves", "hi")
-    q = wave >> 1
-    if mode == "hi":
-        return uniform(PAIRS - 1 - q), uniform((WAVES - 1 - wave) & 1), WAVES - 1
-    if mode == "lo":
-        return uniform(q), uniform(wave & 1), 0
-    assert mode == "spread", mode
-    return uniform((q >> 1) + (PAIRS // 2) * (q & 1)), uniform(wave & 1), 0
-
-
-def _touch(vals):
-    """A fake use of loaded words (timing experiments): the loads stay, and stay in order."""
-    from flydsl._mlir.dialects import llvm
-    from flydsl.expr.typing import as_ir_value
-
-    for i in range(0, len(vals), 8):
-        part = vals[i : i + 8]
-        llvm.InlineAsmOp(None, [as_ir_value(fx.Int32(v)) for v in part], "", ",".join(["v"] * len(part)),
-                         has_side_effects=True)  # fmt: skip
+    """(pair, which) of this wave: pair 0 = waves 15 / 14, pair 7 = waves 1 / 0 (the waves that rank rows have
+    a task last)."""
+    return uniform(PAIRS - 1 - (c.wave >> 1)), uniform((WAVES - 1 - c.wave) & 1)
 
 
 def gu_lane_off(c):
     """This lane's word offsets in a super-row's weights / scale dwords, as opaque registers known to be
     small: LLVM then folds ``offset + constant`` into the load instructions' offset fields (one address
     register for all the loads of a task instead of one a load; ``base.tile_base``'s rule)."""
-    st = s4_state(c)
+    st = moe_state(c)
     if "gu_off" not in st:
         lane = c.lane
         st["gu_off"] = (
@@ -168,23 +156,21 @@ def gu_issue(c, rw, rs, kc):
     """K chunk ``kc`` of a super-row: the two tiles' A operands (8 dwords a lane each) and the scale dword.
     ``rw`` / ``rs``: buffer resources at the super-row's first weight / scale byte, so the lane offset is
     the same register for every load and the rest is in the instruction's offset field."""
-    lane = c.lane
-    cm = s4_opt(c, "gu_cm", CM_NT)
     off, soff = gu_lane_off(c)
     tiles = []
     for t in range(2):
-        lo = ld4(rw, off + (t * TILE_WORDS + kc * 256), cm)
-        hi = ld4(rw, off + (t * TILE_WORDS + kc * 256 + 128), cm)
+        lo = ld4(rw, off + (t * TILE_WORDS + kc * 256), CM_NT)
+        hi = ld4(rw, off + (t * TILE_WORDS + kc * 256 + 128), CM_NT)
         tiles.append(cat([lo, hi]))
-    sa = fx.Int32(
-        bo.buffer_load(rs, soff + kc * 32, vec_width=1, dtype=T.i32, cache_modifier=cm)
-    )
-    return tiles, sa
+    at = soff + kc * 32
+    sa = bo.buffer_load(rs, at, vec_width=1, dtype=T.i32, cache_modifier=CM_NT)
+    return tiles, fx.Int32(sa)
 
 
-def gu_chain(c, rw, rs, pend=None):
+def gu_chain(c, rw, rs, pend, last_issued=None):
     """The super-row's two accumulators a column tile: 20 chunks chained in ascending K, ``GU_WINDOW``
-    chunks of weights in flight (``pend``: the first window, issued already)."""
+    chunks of weights in flight (``pend``: the first window, issued already). ``last_issued()`` runs once the
+    last chunk's loads are out."""
     NCT, lane, xi = c.NCT, c.lane, c.xi
     L = moe_lds(c)
     m, h = lane % 16, lane // 16
@@ -193,14 +179,13 @@ def gu_chain(c, rw, rs, pend=None):
     accs = [
         [fx.Vector.filled(8, 0.0, fx.Float32) for _ in range(NCT)] for _ in range(2)
     ]
-    W = s4_opt(c, "gu_window", GU_WINDOW)
-    pend = (
-        list(pend) if pend is not None else [gu_issue(c, rw, rs, kc) for kc in range(W)]
-    )
+    pend = list(pend)
     rocdl.sched_barrier(0)
     for kc in range(X_CHUNKS):
-        if kc + W < X_CHUNKS:
-            pend.append(gu_issue(c, rw, rs, kc + W))
+        if kc + GU_WINDOW < X_CHUNKS:
+            pend.append(gu_issue(c, rw, rs, kc + GU_WINDOW))
+            if kc + GU_WINDOW == X_CHUNKS - 1 and last_issued is not None:
+                last_issued()
         a, sa = pend[kc]
         sb = fx.ptr_load(xs + (kc * XS_STRIDE + lane))
         for ct in range(NCT):
@@ -208,38 +193,30 @@ def gu_chain(c, rw, rs, pend=None):
             p = xq + ((ct * 16 + m) * XQ_STRIDE + kc * 32 + h * 4)
             b = cat([cat([lds4(p), lds4(p + 8)]), cat([lds4(p + 16), lds4(p + 24)])])
             for t in range(2):
-                if s4_opt(
-                    c, "gu_nowmma", 0
-                ):  # a timing experiment: the loads without the matrix ops
-                    _touch(
-                        [a[t][e] for e in range(8)]
-                        + [b[e] for e in range(16)]
-                        + [sa, sb]
-                    )
-                else:
-                    accs[t][ct] = wmma_a8w4(a[t], b, accs[t][ct], sa, sb, t, ct)
+                accs[t][ct] = wmma_a8w4(a[t], b, accs[t][ct], sa, sb, t, ct)
         rocdl.sched_barrier(0)
     return accs
 
 
 def gu_ptrs(c, layer):
-    """The layer's w13 / w13-scale base addresses, loaded once (at the stage's start, off the task path)."""
-    key = ("gu_ptrs", layer)
-    if key not in s4_state(c):
-        s4_state(c)[key] = (c.ptr(layer, LY.P_GU), c.ptr(layer, LY.P_GU_S))
-    return s4_state(c)[key]
+    """The layer's w13 / w13-scale and w2 / w2-scale base addresses, loaded at the stage's start, off the
+    task path (a side-effecting use keeps LLVM from sinking a scalar load to its first use, in front of the
+    weight loads)."""
+    key = ("ptrs", layer)
+    if key not in moe_state(c):
+        slots = (LY.P_GU, LY.P_GU_S, LY.P_DN, LY.P_DN_S)
+        moe_state(c)[key] = [c.ptr(layer, slot) for slot in slots]
+        for v in moe_state(c)[key]:
+            moe_down.pin_s(v)
+    return moe_state(c)[key]
 
 
 def gu_rsrc(c, layer, e, sr, live=None):
     """Buffer resources at super-row ``sr`` of expert ``e``'s w13 / w13 scales (``live`` false: zero-size,
     loads return zeros without traffic)."""
-    pw, ps = gu_ptrs(c, layer)
+    pw, ps = gu_ptrs(c, layer)[:2]
     w13 = pw + fx.Int64(e) * GU_BYTES + fx.Int64(sr) * (2 * TILE_WORDS * 4)
     s13 = ps + fx.Int64(e) * GU_SBYTES + fx.Int64(sr) * (SR_SWORDS * 4)
-    if s4_opt(
-        c, "gu_dry", 0
-    ):  # a timing experiment: no memory traffic (every load returns zeros)
-        return rsrc(w13, fx.Int64(0)), rsrc(s13, fx.Int64(0))
     if live is None:
         return rsrc(w13), rsrc(s13)
     nb = live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
@@ -247,10 +224,10 @@ def gu_rsrc(c, layer, e, sr, live=None):
 
 
 @flyc.jit
-def gu_finish(c, layer, accs, sl, blk, which, par):
+def gu_finish(c, layer, accs, rks, blk, which, par):
     """A wave's super-row from its accumulators to the published ``mid`` pairs: ``silu(g) * u``, the MX
     block's amax with the pair's other wave (LDS, one barrier), E8M0 scale, E4M3 codes, and the stores of
-    the rows routed to slot ``sl`` (None: the shared expert, every row at rank 10)."""
+    the rows routed to the task's expert (``rks``: their ranks, ``moe_route.row_ranks``)."""
     S, NCT, lane, wave = c.S, c.NCT, c.lane, c.wave
     L = moe_lds(c)
     m, h = lane % 16, lane // 16
@@ -284,7 +261,7 @@ def gu_finish(c, layer, accs, sl, blk, which, par):
         )
         tok = ct * 16 + m
         tc = fx.min(tok, fx.Int32(S - 1))
-        rk = fx.Int32(MID_PAIR - 1) if sl is None else pair_rank(c, sl, tok)
+        rk = rks[ct]
         ok = (tok < S) & (rk < MID_PAIR)
         rec = (tc * MID_PAIR + fx.min(rk, fx.Int32(MID_PAIR - 1))) * MID_DW
         # a store instruction stays under 256 B: at most 16 lanes x 8 B
@@ -301,102 +278,104 @@ def gu_finish(c, layer, accs, sl, blk, which, par):
             put(mid, rec + MID_CODE + blk, e8 << ((blk % 4) * 8), False)
 
 
-def gu_task(c, layer, e, sl, blk, which, par, sw=None):
-    """One wave's (expert ``e`` of slot ``sl``, MX block ``blk``, super-row ``which`` of the block) from the
-    weight loads to the published ``mid`` pairs (``sw``: the wave whose lane 0 stamps the timeline)."""
+def gu_task(c, layer, e, blk, which, par):
+    """One wave's (expert ``e``, MX block ``blk``, super-row ``which`` of the block) from the weight loads to the
+    published ``mid`` pairs."""
     rw, rs = gu_rsrc(c, layer, e, 2 * blk + which)
-    if sw is not None:
-        s4_stamp(c, 10, sw)
-    accs = gu_chain(c, rw, rs)
-    if sw is not None:
-        s4_stamp(c, 11, sw)
-    gu_finish(c, layer, accs, sl, blk, which, par)
-    if sw is not None:
-        s4_stamp(c, 12, sw)
+    pend = [gu_issue(c, rw, rs, kc) for kc in range(GU_WINDOW)]
+    rks = row_ranks(c, e)
+    gu_finish(c, layer, gu_chain(c, rw, rs, pend), rks, blk, which, par)
 
 
-# ---------------------------------------------------------------- the shared expert, started early
-def gu_early_ok(c):
-    """The early shared-expert phase uses waves 14 / 15 (pair 0 of the "hi" wave map) while waves
-    0 .. S - 1 rank the rows."""
-    on = bool(s4_opt(c, "gu_early", False))
-    assert not on or s4_opt(c, "gu_waves", "hi") == "hi"
-    return on and c.S <= WAVES - 2
+# ---------------------------------------------------------------- the CTA's progress, for its idle waves
+def count_wave(c, at):
+    """Count this wave in the CTA's counter at LDS words ``at`` .. + 31 (a copy a lane)."""
+    fx.atomic_add(c.xi + (at + c.lane), fx.Int32(1), syncscope="workgroup")
 
 
-def gu_early(c, layer):
-    """Call before ``stage_router`` (else ``stage_gate_up`` does it at its start): the shared expert's 20
-    block tasks are known before the routing, so their pair (waves 15 / 14 of the CTAs at positions 0..19)
-    issues its first window of chunks now; the chain runs while the other waves wait for the logits and
-    rank them (``gu_shared_phase``). Every other wave's loads read a zero-size buffer."""
-    if not gu_early_ok(c) or ("sh", layer) in s4_state(c):
-        return
-    wave = c.wave
-    pos = uniform(gu_position(c.bid))
-    live = (
-        uniform(
-            ((pos < GU_BLOCKS) & (wave >= WAVES - 2)).select(fx.Int32(1), fx.Int32(0))
-        )
-        != 0
-    )
-    blk = uniform(fx.min(pos, fx.Int32(GU_BLOCKS - 1)))
-    which = uniform((WAVES - 1 - wave) & 1)
-    rw, rs = gu_rsrc(c, layer, fx.Int32(SHARED_EXPERT), 2 * blk + which, live)
-    pend = [gu_issue(c, rw, rs, kc) for kc in range(s4_opt(c, "gu_window", GU_WINDOW))]
-    s4_state(c)[("sh", layer)] = (live, blk, which, rw, rs, pend)
+def last_issued_at(c):
+    return moe_lds(c).PROG
+
+
+def mid_out_at(c):
+    return moe_lds(c).PROG + WAVE
 
 
 @flyc.jit
-def gu_shared_phase(c, layer, topk):
-    """``route``'s top-k phase with the shared expert's pair busy: that pair finishes its chain and
-    publishes (its amax barrier is the phase's closing barrier); every other wave runs ``topk``."""
-    live, blk, which, rw, rs, pend = s4_state(c)[("sh", layer)]
-    barrier = c.barrier
-    if live:
-        gu_finish(c, layer, gu_chain(c, rw, rs, pend), None, blk, which, 1)
-    else:
-        topk()
-        barrier()
+def down_early(c, layer, ntask, pos, ws, off):
+    """A wave without a gate/up task: its rank's down weights, tile by tile (``moe_down.rank_issue``), behind the
+    CTA's own gate/up traffic. Takes the round's barrier (``gu_finish``) in between. The waits end: they are for
+    waves of this CTA whose loads are out."""
+    busy = uniform((ntask - pos + (POSITIONS - 1)) // POSITIONS)
+    busy = 2 * fx.min(fx.max(busy, fx.Int32(0)), fx.Int32(PAIRS))
+    _, least, most = moe_down.tile_split(c.S)
+    if const_expr(most > least):
+        moe_down.lds_wait(c, last_issued_at(c), busy)
+        ws = moe_down.rank_issue(c, layer, least, most, ws, off)
+    c.barrier()
+    moe_down.lds_wait(c, mid_out_at(c), busy)
+    return moe_down.rank_issue(c, layer, 0, least, ws, off)
 
 
 @flyc.jit
 def stage_gate_up(c, layer):
-    """Every CTA: stage x (unless the router stage did), ``route``, then this CTA's block tasks in rounds
-    of up to 8 (a pair of waves each)."""
-    early = gu_early_ok(c)
-    # (taken inside this layer's tasks: another layer's do not dominate them)
-    s4_state(c).pop("gu_off", None)
+    """Every CTA: ``route_ids``, then this CTA's block tasks in rounds of up to 8 (a pair of waves each). The
+    first window of round 0's weights goes out before the route tables are built. With ``moe_down.whole_tiles``
+    the waves take their down weights along (``moe_state``: "down")."""
+    moe_state(c).pop(
+        "gu_off", None
+    )  # taken inside this layer: another layer's do not dominate it
     gu_ptrs(c, layer)
-    gu_early(c, layer)
-    stage_x(c, layer)
-    # the tables gate/up needs (slots, ranks); the weights are fetched after the tasks
-    if const_expr(early):
-        route(c, layer, lambda c_, topk: gu_shared_phase(c_, layer, topk), finish=False)
-    else:
-        route(c, layer, finish=False)
-    first = GU_BLOCKS if early else 0  # the shared expert's tasks are done
-    S, bid, xi = c.S, c.bid, c.xi
-    L = moe_lds(c)
-    rl = RouteLayout(S)
-    ns = n_slots(c)
+    S = c.S
+    s4_stamp(c, 8)
+    keys = route_ids(c, layer)
+    un = union(c)
+    ns = un[3] + 1
     ntask = ns * GU_BLOCKS
-    pos = uniform(gu_position(bid))
-    pair, which, sw = gu_wave_map(c)
-    nround = uniform((ntask - pos + (PAIRS * POSITIONS - 1)) // (PAIRS * POSITIONS))
-    slot_e = xi + (L.RT + rl.SLOT_E)
-    barrier = c.barrier  # bound here: a method called on ``c`` inside a traced block would make ``c`` loop state
+    pos = uniform(gu_position(c.bid))
+    pair, which = gu_wave_map(c)
+    barrier = c.barrier
+
+    def task(i):
+        """(expert, block) of block task ``i``."""
+        slotp = fx.Int32(fx.Uint32(i) // GU_BLOCKS)
+        sl = uniform((slotp == 0).select(ns - 1, slotp - 1))
+        return slot_expert(c, un, sl), i - slotp * GU_BLOCKS
+
+    i0 = uniform(pair * POSITIONS + pos)
+    live = uniform((i0 < ntask).select(fx.Int32(1), fx.Int32(0))) != 0
+    e, blk = task(i0)
+    rw, rs = gu_rsrc(c, layer, e, 2 * blk + which, live)
+    s4_stamp(c, 10, WAVES - 1)
+    pend = [gu_issue(c, rw, rs, kc) for kc in range(GU_WINDOW)]
+    tables(c, un)
+    all_rank_weights(c, keys)
     s4_stamp(c, 5)
-    for r in range(0, nround):
+    early = moe_down.whole_tiles(S)
+    ws, off = moe_down.no_weights(S), moe_down.lane_off(c)
+    if live:
+        rks = row_ranks(c, e)
+        counted = (lambda: count_wave(c, last_issued_at(c))) if early else None
+        accs = gu_chain(c, rw, rs, pend, counted)
+        s4_stamp(c, 11, WAVES - 1)
+        gu_finish(c, layer, accs, rks, blk, which, 0)
+        s4_stamp(c, 12, WAVES - 1)
+        if const_expr(early):
+            count_wave(c, mid_out_at(c))
+            most = moe_down.tile_split(S)[2]
+            ws = moe_down.rank_issue(c, layer, 0, most, ws, off)
+    else:
+        if const_expr(early):
+            ws = down_early(c, layer, ntask, pos, ws, off)
+        else:
+            barrier()
+    if const_expr(early):
+        moe_state(c)[("down", layer)] = ws
+    for r in range_constexpr(1, -(-max_slots(S) * GU_BLOCKS // (PAIRS * POSITIONS))):
         i = uniform((r * PAIRS + pair) * POSITIONS + pos)
-        if (i < ntask) & (i >= first):
-            slotp = i // GU_BLOCKS
-            blk = i % GU_BLOCKS
-            sl = (slotp == 0).select(ns - 1, slotp - 1)
-            e = uniform(fx.ptr_load(slot_e + sl))
-            gu_task(c, layer, e, sl, blk, which, r % 2, sw)
+        if i < ntask:
+            gu_task(c, layer, *task(i), which, r % 2)
         else:
             barrier()
     s4_stamp(c, 6)
-    route_weights(
-        c, layer
-    )  # (ends with the LDS barrier that also publishes PRK to a CTA without tasks)
+    ranks(c)
