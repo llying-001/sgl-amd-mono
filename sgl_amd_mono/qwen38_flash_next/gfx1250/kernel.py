@@ -41,7 +41,7 @@ from . import layout as LY
 from .base import make_ctx
 from .config import MonoBuild
 from .stages.gdn_core import stage_core, units_per_cta
-from .stages.mix import MixPlace, down_tiles, mix_ahead, stage_mix
+from .stages.mix import MixPlace, down_tiles, mix_ahead, mix_geom, stage_mix
 from .stages.moe_down import stage_down
 from .stages.moe_gu import stage_gate_up
 from .stages.moe_route import stage_router
@@ -94,14 +94,17 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     out_proj takes the top slots of the dies, past the core's CTAs where a die has room for
     both. The MoE mixer's down tasks sit on the CTAs of die 0 that out_proj leaves idle, with
     as many row tiles each as that takes: their weights are there when the streams arrive
-    (the default placement if they do not fit). The attention mixer keeps the default. The
-    QSA prep's index tasks and q / k / v tasks sit on the top slots of the dies, which take
-    no index-scoring item (``qsa_index.IndexPlace``), below its select tasks."""
+    (the default placement if they do not fit). The attention mixer keeps the default. Its up
+    tasks publish the last of in_proj's input: their CTAs enter it late, with no weights in
+    flight, and take one tile each. The QSA prep's index tasks and q / k / v tasks sit on the
+    top slots of the dies, which take no index-scoring item (``qsa_index.IndexPlace``), below
+    its select tasks."""
     out_die = LY.OUT_RG // LY.DIES  # out_proj tiles a die
     idle = LY.DIE_CTAS - out_die
     out = idle if kind == "gdn" else 0
     tiles = down_tiles(S, idle)
     past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
+    mix = mix_geom(S)  # the attention site's tasks: down from slot 0 on, up behind them
     place = LaunchPlace(
         mix_a=MixPlace(0),
         mix_m=MixPlace(past, out, tiles) if tiles else MixPlace(0),
@@ -111,6 +114,7 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
         out=out,
         router=0,
         prep=PrepPlace(idx_base=224, qkv_base=104) if S <= 4 else PREP_PLACE,
+        ip_late=(0, ((mix.D, mix.U, 1),)),
     )
     own = [o for o in over if o[0] not in MEASURES and (len(o) == 2 or o[0] == kind)]
     return place._replace(**{o[-2]: o[-1] for o in own})
