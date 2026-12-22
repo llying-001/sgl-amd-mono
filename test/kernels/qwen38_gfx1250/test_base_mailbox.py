@@ -170,6 +170,56 @@ def build_starved():
     return build_stage_kernel(_key(), body, name="starved", stop=False)
 
 
+PING_ROUNDS = 20
+LINE_PAIRS = 16  # pairs of a 128-byte line
+
+
+def build_ping():
+    """Thread 0 of CTA b and of CTA b ^ m (m: word 0 of G_TEST0) hand a pair back and
+    forth: row b of the int64 [256][3] buffer G_TEST1 := the clock before and after all
+    but the first rounds, and the raw workgroup id."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import const_expr, range_constexpr
+    from flydsl.expr.typing import T
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.base import clock, rsrc
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import build_stage_kernel
+
+    @flyc.jit
+    def body(c):
+        r_m = rsrc(c.gptr(LY.G_TEST0))
+        m = fx.Int32(bo.buffer_load(r_m, 0, vec_width=1, dtype=T.i32))
+        out = c.gptr(LY.G_TEST1) + fx.Int64(c.bid * 24)
+        box = c.mb(0, "ilog")
+        lead = c.bid < (c.bid ^ m)
+        first = fx.min(c.bid, c.bid ^ m) * (2 * PING_ROUNDS * LINE_PAIRS)
+
+        def keep(i, v):
+            ptr = fx.Pointer[fx.Int64, fx.AddressSpace.Global, 8].ir_type
+            fx.generic_store(fx.inttoptr(ptr, out + fx.Int64(8 * i)), v)
+
+        if c.tid == 0:
+            keep(2, fx.Int64(fx.block_idx.x))
+            for r in range_constexpr(PING_ROUNDS):
+                if const_expr(r == 4):
+                    keep(0, clock())
+                # a round has two lines of its own: the launch has one tag
+                there = first + 2 * r * LINE_PAIRS
+                back = there + LINE_PAIRS
+                if lead:
+                    c.put(box, there, fx.Int32(r), False)
+                    c.poll([(box, back, 1)])
+                else:
+                    c.poll([(box, there, 1)])
+                    c.put(box, back, fx.Int32(r), False)
+            keep(1, clock())
+
+    return build_stage_kernel(_key(), body, name="ping")
+
+
 def _host(stamps=False, deadline_s=20.0):
     from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import StageHost
 
@@ -297,6 +347,41 @@ def test_context_ids_placement_and_pointer_table():
     # every task index is taken exactly once in every mode
     for col in range(2, 8):
         assert sorted(o[:, col].tolist()) == list(range(G))
+
+
+def test_the_die_map_holds_on_every_stream():
+    """``layout.die_of`` against measured round trips: a pair of CTAs on one die is faster
+    than a pair across the two, on the default stream and on others. The dispatcher deals
+    the workgroups from another XCD on another hardware queue, so a die taken from the raw
+    workgroup id would fail here."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    host = _host()
+    mask = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.zeros(G, 3, dtype=torch.int64, device="cuda")
+    host.set_ptr(host.n_layers, LY.G_TEST0, mask)
+    host.set_ptr(host.n_layers, LY.G_TEST1, out)
+    launch = build_ping()
+    bid = torch.arange(G)
+    offsets = set()
+    streams = [torch.cuda.current_stream()] + [torch.cuda.Stream() for _ in range(6)]
+    for i, stream in enumerate(streams):
+        with torch.cuda.stream(stream):
+            same, cross = [], []
+            for m in range(1, LY.XCDS):
+                mask.fill_(m)
+                for _ in range(3):  # the first launch on a stream may be cold
+                    host.run(launch)
+                    host.next_step()
+                assert host.error_words() == [0, 0, 0]
+                o = out.cpu()
+                offsets |= set(((o[:, 2] - bid) % LY.XCDS).tolist())
+                for x in range(LY.XCDS):
+                    trip = int((o[:, 1] - o[:, 0])[bid % LY.XCDS == x].median())
+                    one_die = LY.die_of(x) == LY.die_of(x ^ m)
+                    (same if one_die else cross).append(trip)
+            assert max(same) < min(cross), (i, sorted(same), sorted(cross))
+    print("workgroup 0's XCD offsets seen:", sorted(offsets))
 
 
 def test_a_starved_wait_ends_at_the_deadline():
