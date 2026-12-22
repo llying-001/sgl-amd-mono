@@ -218,13 +218,14 @@ def build_out_proj(
             task = c.placed(base, mode)
             if (task < LY.OUT_RG) & (c.tid < 16 * c.S):
                 t, p = c.tid // 16, (c.tid % 16) // 2
-                wsc = P._pair_scales(c, c.ptr(0, LY.P_OUT_S), task, p)
+                rg = P._out_tile(task, mode)
+                wsc = P._pair_scales(c, c.ptr(0, LY.P_OUT_S), rg, p)
                 y0, y1 = P._tile_y(c, parts[0], parts[1], wsc, t, p)
                 out = rsrc(c.gptr(LY.G_TEST0), c.S * HIDDEN * 4)
                 bo.buffer_store(
                     (c.tid % 2 == 0).select(y0, y1),
                     out,
-                    t * HIDDEN + task * 16 + c.tid % 16,
+                    t * HIDDEN + rg * 16 + c.tid % 16,
                 )
 
     return build_stage_kernel(
@@ -463,6 +464,15 @@ def test_out_proj_tiles_avoid_the_gdn_core_and_use_both_dies(R_):
     assert sum(LY.die_of(b) for b in ctas) == LY.OUT_RG // 2
     core = {LY.task_cta(u, 0, "spread") for u in range(48 * R_)}
     assert not core & set(ctas)
+    # the tiles of a 128-byte line of ``h1`` (2) and ``h1ssq`` (16) are one die's
+    for n in (2, 16):
+        for rg0 in range(0, LY.OUT_RG, n):
+            assert len({LY.die_of(b) for b in ctas[rg0 : rg0 + n]}) == 1
+    # the host mirror is the kernel's map
+    for k in range(LY.OUT_RG):
+        assert P.out_proj_cta(P._out_tile(k, "spread"), base) == LY.task_cta(
+            k, base, "spread"
+        )
 
 
 # ---------------------------------------------------------------- in_proj

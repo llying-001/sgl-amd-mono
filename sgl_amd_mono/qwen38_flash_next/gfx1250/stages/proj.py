@@ -93,7 +93,8 @@ the tiles each still takes (``stage_in_proj``); their die then computes less and
 other die more (up to 5 tiles a CTA: 640).
 qsa_proj: qkv tile rg on CTA ``rg % 256``; the 40 index tiles (the layer's critical
 chain starts with them) one a CTA on the die of the prep stage's index tasks.
-out_proj: ``"spread"`` over both dies, past the GDN core's CTAs.
+out_proj: ``"spread"`` over both dies, past the GDN core's CTAs; a die computes
+one half of the tiles, neighbours (``_out_tile``).
 """
 
 import flydsl.compiler as flyc
@@ -381,8 +382,21 @@ def out_proj_base(kind: str, R: int) -> int:
     )
 
 
+def _out_tile(task, mode):
+    """The row tile of out_proj task ``task`` (int or traced). ``"spread"``: die d's
+    tasks 2 i + d are tiles d OUT_RG / DIES + i. Two neighbouring tiles share every 128-byte line of
+    ``h1``, and 16 of them a line of ``h1ssq``; a line that CTAs of both dies write while
+    the mixer polls it arrives much later than one written from a single die."""
+    if mode != "spread":
+        return task
+    return (task >> 1) + (task & 1) * (LY.OUT_RG // LY.DIES)
+
+
 def out_proj_cta(rg: int, base: int = 0, mode: str = "spread") -> int:
     """The CTA that computes out_proj row tile ``rg`` (0 .. 159)."""
+    if mode == "spread":  # the task of tile ``rg`` (inverse of ``_out_tile``)
+        die, i = divmod(rg, LY.OUT_RG // LY.DIES)
+        rg = 2 * i + die
     return LY.task_cta(rg, base, mode)
 
 
@@ -1306,7 +1320,7 @@ def _out_proj(c, layer, src, parts, base, mode, hc, ks, sk, npiece, relay, combi
     task = c.placed(base, mode)
     if task < LY.OUT_RG:
         K = GDN_VAL_DIM
-        rg = task
+        rg = _out_tile(task, mode)
         act = (c.M.ACT, LY.act_stride8(K))
         nsw = WAVES - ks
         nj = K // 4 // (nsw * WAVE)  # column rounds of the staging waves
