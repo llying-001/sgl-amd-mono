@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: B023, E501, SIM102
+"""Hyper-connection (HC) mixer and combine of the Qwen3.8-Flash-Next gfx1250 monokernel.
+
+``stage_mix`` runs at 97 sites a verify step (the attention side "a" and the MoE side
+"m" of every layer, and the model-level final mixer); ``combine_rows`` is called by
+the stages that produce a block output (the output projection, the MoE down stage).
+
+The math, as SGLang runs it on gfx1250 (``GatedResidual``: ``grouped_gemma_rmsnorm``,
+``hc_mix_twopass``, ``hc_combine_split``), with its rounding points::
+
+    rstd[t, b] = rsqrt(mean(h[t, b]^2) + eps)                 from the producers' partials
+    hn[t, k]   = bf16(h[t, k] * rstd[t, k // 2560] * (1 + wn[k]))
+    tt[t, i]   = bf16(silu((sum_k hn[t, k] Wd[i, k]) / 4))    K = 10240, fp32 sums
+    x[t, j]    = bf16(1/4 sum_b sigmoid(sum_i tt[t, i] Wu[b 2560 + j, i]) hn[t, b 2560 + j])
+    gate[t, b] = 2 sigmoid((sum_k hn[t, k] Winj[b, k]) / 4)
+    h'[t, b 2560 + j] = bf16(fma(gate[t, b], y[t, j], h[t, b 2560 + j]))      (combine)
+
+Numerics: fp32 accumulation of exact bf16 products in this file's order (the 4
+branches' partials summed in branch order; 16 waves a branch), hardware rsqrt / exp /
+reciprocal; SGLang's kernels use another order, so the results agree to fp32
+accumulation tolerance before each bf16 rounding
+(``test/kernels/qwen38_gfx1250/s1/ref.py``).
+
+Weights are read in place, row-major bf16 as SGLang keeps them: ``hc_norm.weight``
+[10240], ``input_mix_weight_down`` [320, 10240], ``input_mix_weight_up`` [10240, 320],
+``block_inject_weight`` [4, 10240].
+
+Task map (``mix_geom``: 124 CTAs, on one cache die)
+---------------------------------------------------
+A site is latency bound: streaming its 13 MB of weights is the small part, but a wave's
+instruction rate does not depend on what the CTA's other 15 waves do, a hand-off
+between CTAs takes a round trip (on one cache die about half of that across) and
+a poll notices it up to one poll period later. So: ONE hand-off inside the site
+(down -> up), every task on consecutive die-ordered slots of one die
+(``placed(base, "die")``), every task's weights requested before it polls, and the
+work of a task spread over all 16 waves so that no wave's path is long.
+
+* **down**: task (row tile rg, branch b) = ``rg * 4 + b``: the 21 row tiles (20
+  low-rank tiles of 16 rows + the inject tile of 4) x the 4 branches (K slices of
+  2560). Wave w holds the tile's five 32-K steps 5 w .. 5 w + 4 of the branch (40
+  VGPRs in flight before the residual stream arrives). The CTA polls the branch of
+  H (a lane 4 elements a load, every wave the K range it multiplies) and the
+  branch's sum-of-squares partials (a wave a row, a lane two partials a load),
+  norms into LDS, multiplies (5 chained WMMAs a wave), sums the 16 waves and
+  publishes the fp32 partial of its (tile, branch). The inject tile's branch-3
+  task polls the other three inject partials and publishes the combine gate.
+* **up**: 640 wave-level tasks of 4 output columns x the 4 branches (16 weight rows
+  = one WMMA tile, K = 320 = 10 chained steps, 80 weight VGPRs in flight), 16 a CTA
+  (40 CTAs). The CTA sums the 4 branch partials of every low-rank value itself
+  (one poll round, two partials a load), SiLU, bf16 -> LDS: no reducer and no
+  second hand-off. The 4
+  branches of an output column sit in one lane pair (l, l ^ 16), so the gate, the
+  product with hn and the branch mean need no LDS: the wave that ran the WMMAs
+  publishes ``mixx`` (and the final mixer's global ``x_out``).
+
+Private layout of the site's mailbox regions (frozen sizes, ``layout.region_pairs``):
+
+* ``mixd`` [10][S][320] pairs: pair ``4 (t 320 + i) + b`` = the fp32 down partial of
+  branch b of low-rank value (t, i) (the 4 branches of a value side by side: an up
+  task loads two a load); slot 9, pairs ``(9 S + t) 320 + 160 + b`` = rstd[t, b]
+  (fp32; published by the down tasks of row tile 0, polled by the up tasks: both
+  sides then norm with the same bits).
+* ``injp`` [10][S][4] pairs: slot s < 3 = fp32 inject partial of branch s, pair
+  ``(s S + t) 4 + b``; slot 9 = the combine gate ``(9 S + t) 4 + b`` (fp32):
+  ``combine_rows`` polls one pair a thread for it.
+* ``mixx`` [S][1280] bf16 pairs: the block input x (the site's output).
+"""
+
+from types import SimpleNamespace
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr import const_expr
+from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr
+from flydsl.expr.typing import T
+
+from .. import layout as LY
+from ..base import (
+    THREADS,
+    WAVE,
+    WAVES,
+    bf2_f32,
+    bf16_pair,
+    bf16_round,
+    fresh,
+    h_quads,
+    h_words,
+    hw_rsq,
+    load_b,
+    mul_b,
+    pin,
+    rsrc,
+    sigmoid,
+    src_rstd,
+    uniform,
+    unit_bf16,
+    wave_sum,
+    xred,
+    xshfl,
+)
+from ..config import EPS, HC, HC_DIM, HC_LOWRANK, HIDDEN
+
+__all__ = [
+    "combine_apply",
+    "combine_fetch",
+    "combine_rows",
+    "mix_geom",
+    "stage_mix",
+    "GATE_SLOT",
+    "TL_MIX",
+    "TL_ARR",
+    "TL_HN",
+    "TL_MM",
+    "TL_PART",
+    "TL_DARR",
+    "TL_TT",
+    "TL_X",
+    "TL_ALL",
+]
+
+KS = HC  # K slices of the down / inject projection: the 4 branches
+KSL = HIDDEN  # 2560 K a slice = 80 WMMA steps = 5 a wave
+DN_STEPS = KSL // 32 // WAVES  # 5 chained steps a wave
+Q_WAVE = DN_STEPS * 32 // 4  # 40 H quads (4 elements) of a row are one wave's K
+DOWN_TILES = HC_LOWRANK // 16  # 20 row tiles of the down weight
+UP_COLS = 4  # output columns of an up wave task (x the 4 branches = 16 weight rows)
+UP_GROUPS = HIDDEN // UP_COLS  # 640
+UP_STEPS = HC_LOWRANK // 32  # 10 WMMA steps of the up projection
+GATE_SLOT = LY.MIX_KSPLIT - 1  # slot 9 of ``injp`` (the gate) and of ``mixd`` (rstd)
+RSTD_PAIR = HC_LOWRANK // 2  # first rstd pair of a row in ``mixd`` slot 9
+B_AHEAD = 6  # WMMA B operands read from LDS ahead of their WMMA (8 VGPRs each)
+HN_CHUNK = 10  # H quads a thread polls and norms a round (S <= 8: all of them)
+TT_CHUNK = 10  # loads of partials a thread sums a poll round (S <= 8: all of them)
+assert KSL % (32 * WAVES) == 0 and KS < GATE_SLOT
+
+# timeline points of a stamping build (thread 0 of a CTA), counted from the site's
+# ``tl`` (default TL_MIX). A down task: the residual stream has arrived (its poll
+# returned); its normed branch is in LDS; its WMMAs are done (accumulators stored);
+# it has published its partial. An up task: the partials have arrived (its first
+# poll returned); tt is in LDS; it has published mixx (= the site).
+TL_MIX = 16
+TL_ARR, TL_HN, TL_MM, TL_PART, TL_DARR, TL_TT, TL_X = range(7)
+TL_ALL = (TL_ARR, TL_HN, TL_MM, TL_PART, TL_DARR, TL_TT, TL_X)
+
+
+def mix_geom(S: int, inject: bool = True) -> SimpleNamespace:
+    """The task map and LDS offsets of a mixer site of S rows (free of FlyDSL: the
+    host side uses it too). ``inject``: the site has a combine (not the final mixer)."""
+    g = SimpleNamespace()
+    g.S, g.NCT = S, LY.nct(S)
+    g.inject = inject
+    g.TILES = DOWN_TILES + (1 if inject else 0)
+    g.D = g.TILES * KS  # down tasks: rg * KS + branch
+    g.U = -(-UP_GROUPS // WAVES)  # up tasks: 16 wave tasks each
+    g.TASKS = g.D + g.U
+    # LDS (words): the accumulator exchange slots [ct] (below W0), then the work area
+    assert g.NCT <= LY.RED_SLOTS
+    # (activation rows: 16 slots a column tile, rows >= S unwritten. A lane of a WMMA
+    # column >= S reads its own slot: clamped to row S - 1 the lanes of a half would
+    # read one address, which the LDS serves one lane at a time)
+    rows = WAVES * g.NCT
+    g.RSTD = LY.RED_SLOTS * LY.RED_SLOT  # rstd of the task's branch [S][32 lanes] f32
+    g.HN = g.RSTD + WAVE * LY.MAX_T  # a normed branch [rows][2560] bf16 (down tasks)
+    g.HN_STRIDE = LY.act_stride(KSL)
+    g.TACT = g.HN + rows * g.HN_STRIDE  # tt [rows][320] bf16 (up tasks)
+    g.TACT_STRIDE = LY.act_stride(HC_LOWRANK)
+    g.END = g.TACT + rows * g.TACT_STRIDE
+    assert g.END <= LY.lds_map(S).PERS, (S, g.END)
+    return g
+
+
+def _div(x, n: int):
+    """x // n of a non-negative traced value (a shift when n is a power of two: the
+    signed division LLVM would emit takes five instructions)."""
+    return x >> (n.bit_length() - 1) if n & (n - 1) == 0 else x // n
+
+
+def _mod(x, n: int):
+    """x % n of a non-negative traced value (a mask when n is a power of two)."""
+    return x & (n - 1) if n & (n - 1) == 0 else x % n
+
+
+def _brow(c, act_off, stride, k):
+    """``ct -> LDS word`` of this lane's bf16 B operand of the 32-K step at K ``k``:
+    as ``base.bcol``, but row slot ``m + 16 ct`` unclamped (``mix_geom``)."""
+    return lambda ct: act_off + (c.m + 16 * ct) * stride + k // 2 + c.h * 8
+
+
+def _chain(c, units, nct):
+    """``units`` multiplied in order into one accumulator a column tile, from zero
+    (``base.mma_units`` with the B operands read ahead): an LDS load takes
+    a while to return, and left to itself LLVM issues a unit's B load right before its
+    WMMA, so the chain takes one LDS latency a step. Here the B operands of the
+    first ``B_AHEAD`` units are requested up front and one more after each WMMA
+    (``pin`` keeps a load behind the WMMA traced before it; what LLVM makes of it
+    at S <= 16: the loads of 3 - 4 units in flight at every WMMA)."""
+    ahead = B_AHEAD if nct == 1 else B_AHEAD // 2
+    n = len(units)
+    acc = c.zero_acc(nct)
+    bw = {
+        j: [load_b(c, units[j], ct) for ct in range(nct)] for j in range(min(ahead, n))
+    }
+    for j in range(n):
+        b = bw.pop(j)
+        acc = [mul_b(c, units[j], b[ct], acc[ct], ct) for ct in range(nct)]
+        if j + 1 < n:
+            pin(acc)
+        if j + ahead < n:
+            bw[j + ahead] = [load_b(c, units[j + ahead], ct) for ct in range(nct)]
+    return acc
+
+
+def _ld2(r, word):
+    """Two i32 words (4 bf16) at word index ``word`` of buffer ``r``."""
+    w = fx.Vector(bo.buffer_load(r, word, vec_width=2, dtype=T.i32))
+    return [w[0], w[1]]
+
+
+def _quad_f32(words):
+    """Two bf16 pair words -> the 4 f32."""
+    lo0, hi0 = bf2_f32(words[0])
+    lo1, hi1 = bf2_f32(words[1])
+    return [lo0, hi0, lo1, hi1]
+
+
+def _pin(v):
+    """``v`` (f32) through an opaque register move: computed here, not later."""
+    return fresh(v.bitcast(fx.Int32)).bitcast(fx.Float32)
+
+
+def _norm_pair(h0, h1, w0, w1, r):
+    """The bf16 pair word (hn0, hn1) = h * rstd * (1 + wn), rounded to nearest even
+    (SGLang's order: ``(x * norm_factor) * (1 + w)``)."""
+    one = fx.Float32(1.0)
+    return bf16_pair(h0 * r * (one + w0), h1 * r * (one + w1))
+
+
+# ====================================================================== down
+def _hn_items(c, i0, i1):
+    """The H quads of rounds [i0, i1) of the down staging: lane -> (ok, row, quad of
+    the branch) of round i. A wave stages the K range it multiplies itself (its 5
+    steps = quads [40 w, 40 w + 40) of every row): item lane + 32 i of the wave's
+    S x 40, so it reads only its own LDS writes and needs no barrier for them."""
+    nw = c.S * Q_WAVE
+    out = []
+    for i in range(i0, i1):
+        ix = fx.min(c.lane + i * WAVE, nw - 1)
+        t = ix // Q_WAVE
+        out.append((c.lane + i * WAVE < nw, t, c.wave * Q_WAVE + ix - t * Q_WAVE))
+    return out
+
+
+def _hn_wn(r_wn, k0, items):
+    """The norm weights (4 f32) of each item's elements."""
+    return [_quad_f32(_ld2(r_wn, k0 // 2 + it * 2)) for _, _, it in items]
+
+
+def _hn_idx(k0, items):
+    """Pair index of each item's first bf16 pair in the streams [S][5120 pairs]."""
+    return [t * (HC_DIM // 2) + k0 // 2 + it * 2 for _, t, it in items]
+
+
+def _hn_fetch(c, src, k0, items):
+    """The 4 f32 of H of each item (a poll round for a mailbox source)."""
+    kind, haddr = src[0], src[1]
+    if kind == "embed":
+        hvs = h_quads(c, src, [(t, it) for _, t, it in items])
+        return [[hv[e] for e in range(4)] for hv in hvs]
+    idx = _hn_idx(k0, items)
+    if kind == "mb":
+        got = c.poll([(haddr, ix, 2, it[0]) for ix, it in zip(idx, items)], 24)
+        return [_quad_f32(gw) for gw in got]
+    r_h = rsrc(haddr)
+    return [_quad_f32(_ld2(r_h, ix)) for ix in idx]
+
+
+def _rstd_word(c, g, kind, t, br):
+    """LDS word of rstd[t, br] for this lane: the lane's copy of the task's branch
+    (``_down_stage_hn``), or the [S][4] table of an embedding source
+    (``base.src_rstd``)."""
+    if kind == "embed":
+        return g.RSTD + t * HC + br
+    return g.RSTD + t * WAVE + c.lane
+
+
+@flyc.jit
+def _hn_store(c, g, kind, br, items, hvs, wns):
+    """HN[t][quad] := the bf16 norm of the 4 elements ``hvs`` with norm weights
+    ``wns`` and the row's rstd, for each of the thread's ``items``."""
+    # every item's rstd is requested before the first store (LLVM keeps a load
+    # behind the LDS stores traced before it: one LDS latency an item otherwise)
+    rs = [fx.ptr_load(c.xs + _rstd_word(c, g, kind, it[1], br)) for it in items]
+    for i in range_constexpr(len(items)):
+        ok, t, it = items[i]
+        r = rs[i]
+        hv, wn = hvs[i], wns[i]
+        if ok:
+            o = g.HN + t * g.HN_STRIDE + it * 2
+            fx.ptr_store(_norm_pair(hv[0], hv[1], wn[0], wn[1], r), c.xs + o)
+            fx.ptr_store(_norm_pair(hv[2], hv[3], wn[2], wn[3], r), c.xs + (o + 1))
+
+
+@flyc.jit
+def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
+    """LDS HN [S][2560] bf16 := the normed branch ``br`` of H (every wave the K range
+    it multiplies: no barrier after it), and RSTD for that branch (with a barrier:
+    a wave norms every row). "mb" / "global" sources: ONE poll round for the
+    branch's sum-of-squares partials (a wave a row, a lane two partials a load) and
+    the wave's part of H (a lane 4 elements a load; rounds past ``HN_CHUNK`` in
+    further polls, so the registers they hold stay bounded); "embed": the
+    embedding rows. The tasks of row tile 0 publish rstd."""
+    S = c.S
+    kind = src[0]
+    k0 = br * KSL
+    ni = (S * Q_WAVE + WAVE - 1) // WAVE
+    n0 = min(ni, HN_CHUNK)
+    items = _hn_items(c, 0, n0)
+    # the norm weights of the thread's elements are requested before the poll
+    wns = _hn_wn(r_wn, k0, items)
+    if const_expr(kind == "embed"):
+        src_rstd(c, src, g.RSTD)  # ends with the barrier
+        hvs = _hn_fetch(c, src, k0, items)
+    else:
+        _, haddr, skind, saddr, npart = src
+        # the branch's sum-of-squares partials: a wave a row, a lane two adjacent
+        # partials a load (64 a round); the waves without a row load nothing
+        npl = (npart + 2 * WAVE - 1) // (2 * WAVE)
+        rows = [r0 + c.wave for r0 in range(0, S, WAVES)]
+        sidx, soks = [], []
+        for row in rows:
+            for i in range(npl):
+                off = 2 * c.lane + 2 * WAVE * i
+                soks.append((row < S) & (off < npart))
+                sidx.append(
+                    (fx.min(row, S - 1) * HC + br) * npart + fx.min(off, npart - 2)
+                )
+        # ONE poll round: the partials, then the wave's part of H (the spec a lane
+        # re-polls while nothing has arrived is the last one: a lane's own H)
+        specs = []
+        if const_expr(skind == "mb"):
+            specs += [(saddr, sidx[j], 2, soks[j]) for j in range(len(sidx))]
+        if const_expr(kind == "mb"):
+            specs += [
+                (haddr, ix, 2, it[0]) for ix, it in zip(_hn_idx(k0, items), items)
+            ]
+        got = c.poll(specs, 24) if specs else []
+        if const_expr(TL_ARR in tlp):
+            c.stamp(tl + TL_ARR)
+        if const_expr(skind == "mb"):
+            svals = [
+                got[j][0].bitcast(fx.Float32) + got[j][1].bitcast(fx.Float32)
+                for j in range(len(sidx))
+            ]
+            got = got[len(sidx) :]
+        else:
+            r_ss = rsrc(saddr)
+            svals = []
+            for j in range_constexpr(len(sidx)):
+                w = fx.Vector(bo.buffer_load(r_ss, sidx[j], vec_width=2, dtype=T.f32))
+                svals.append(w[0] + w[1])
+        if const_expr(kind == "mb"):
+            hvs = [_quad_f32(gw) for gw in got]
+        else:
+            hvs = _hn_fetch(c, src, k0, items)
+        for ci in range_constexpr(len(rows)):
+            # wave-uniform: only the waves with a row reduce
+            if rows[ci] < S:
+                acc = fx.Float32(0.0)
+                for i in range_constexpr(npl):
+                    j = ci * npl + i
+                    acc = acc + soks[j].select(svals[j], fx.Float32(0.0))
+                # a copy a lane: the readers' 32 lanes then load 32 words, not one
+                fx.ptr_store(
+                    hw_rsq(wave_sum(acc) * (1.0 / HIDDEN) + EPS),
+                    c.xs + (g.RSTD + rows[ci] * WAVE + c.lane),
+                )
+        c.barrier()
+    if rg == 0:
+        if c.tid < S:
+            rv = fx.ptr_load(c.xs + _rstd_word(c, g, kind, c.tid, br))
+            c.put(
+                mixd, (GATE_SLOT * S + c.tid) * HC_LOWRANK + RSTD_PAIR + br, rv, False
+            )
+    _hn_store(c, g, kind, br, items, hvs, wns)
+    for i0 in range_constexpr(n0, ni, HN_CHUNK):
+        more = _hn_items(c, i0, min(i0 + HN_CHUNK, ni))
+        wn2 = _hn_wn(r_wn, k0, more)
+        _hn_store(c, g, kind, br, more, _hn_fetch(c, src, k0, more), wn2)
+
+
+@flyc.jit
+def _down_emit(c, g, mixd, injp, rg, br):
+    """The tile's partials from the exchange slot: value v = (row t, weight row r) on
+    thread v (rounds of 512; a wave without values skips): the fp32 sum over the 16
+    waves -> ``mixd`` pair 4 (t 320 + i) + br. The inject tile (4 rows): -> ``injp``
+    slot ``br``, and its branch-3 task polls the three other partials, sums in
+    branch order and publishes the combine gate."""
+    S, nct = c.S, c.NCT
+    nv = 16 * S
+    ps = fresh(c.tid0)
+    for i in range_constexpr((nv + THREADS - 1) // THREADS):
+        if c.wave * WAVE + i * THREADS < nv:
+            v = ps + i * THREADS
+            # (16 S is below a wave's 32 values when S = 1: a row a lane half)
+            ok = v < nv
+            vc = fx.min(v, nv - 1)
+            t = _div(vc, 16)
+            r = _mod(vc, 16)
+            own = c.red_rows(0, WAVES, r, t, 0, nct)
+            if rg < DOWN_TILES:
+                if ok:
+                    c.put(mixd, (t * HC_LOWRANK + rg * 16 + r) * KS + br, own)
+            else:
+                ok = ok & (r < HC)
+                if br < KS - 1:
+                    if ok:
+                        c.put(injp, (br * S + t) * HC + r, own)
+                else:
+                    rc = ok.select(r, fx.Int32(0))
+                    got = c.poll(
+                        [(injp, (s * S + t) * HC + rc, 1, ok) for s in range(KS - 1)]
+                    )
+                    d = got[0][0].bitcast(fx.Float32)
+                    for s in range_constexpr(1, KS - 1):
+                        d = d + got[s][0].bitcast(fx.Float32)
+                    gate = fx.Float32(2.0) * sigmoid((d + own) * (1.0 / HC))
+                    if ok:
+                        c.put(injp, (GATE_SLOT * S + t) * HC + r, gate)
+
+
+@flyc.jit
+def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
+    """Down task ``k`` = (row tile k // 4, branch k % 4) of this CTA."""
+    nct = c.NCT
+    rg = _div(k, KS)
+    br = _mod(k, KS)
+    step0 = (
+        br * (KSL // 32) + c.wave * DN_STEPS
+    )  # this wave's first 32-K step of the row
+    mixd = c.mb(layer, hc + ".mixd")
+    # ---- the weights first: the wave's 5 steps in flight before any poll
+    if const_expr(g.inject):
+        is_inj = rg == DOWN_TILES
+        addr = is_inj.select(c.ptr(layer, p_inj), c.ptr(layer, p_down))
+        row = is_inj.select(c.m & (HC - 1), rg * 16 + c.m)
+        nb = is_inj.select(fx.Int32(HC * HC_DIM * 2), fx.Int32(HC_LOWRANK * HC_DIM * 2))
+        r_w = rsrc(addr, fx.Int64(nb))
+    else:
+        row = rg * 16 + c.m
+        r_w = rsrc(c.ptr(layer, p_down), HC_LOWRANK * HC_DIM * 2)
+    base = fresh(row * (HC_DIM // 2) + c.h * 8 + step0 * 16) & 0x1FFFFFFF
+    units = [
+        unit_bf16(
+            c,
+            r_w,
+            None,
+            e,
+            HC_DIM,
+            _brow(c, g.HN, g.HN_STRIDE, (c.wave * DN_STEPS + e) * 32),
+            base=base,
+        )
+        for e in range(DN_STEPS)
+    ]
+    # ---- the residual stream's branch, normed, into LDS
+    _down_stage_hn(c, g, src, rsrc(c.ptr(layer, p_norm)), mixd, rg, br, tl, tlp)
+    if const_expr(TL_HN in tlp):
+        c.stamp(tl + TL_HN)
+    # ---- multiply; the 16 waves' accumulators through the exchange slot
+    c.store_acc(_chain(c, units, nct), 0, nct)
+    if const_expr(TL_MM in tlp):
+        c.stamp(tl + TL_MM)
+    c.barrier()
+    _down_emit(c, g, mixd, c.mb(layer, hc + ".injp"), rg, br)
+    if const_expr(TL_PART in tlp):
+        c.stamp(tl + TL_PART)
+
+
+# ====================================================================== up
+def _up_units(c, g, layer, p_up, cg, wlive):
+    """The 10 weight steps of an up task wave, in flight (80 VGPRs): WMMA row M is
+    weight row (M // 4) * 2560 + 4 cg + M % 4 (branch M // 4, column 4 cg + M % 4)."""
+    j0 = cg * UP_COLS
+    r_wu = c.rsrc_if(c.ptr(layer, p_up), wlive, HC_DIM * HC_LOWRANK * 2)
+    row = (c.m >> 2) * HIDDEN + j0 + (c.m & 3)
+    base = fresh(row * (HC_LOWRANK // 2) + c.h * 8) & 0x1FFFFFFF
+    return [
+        unit_bf16(
+            c,
+            r_wu,
+            None,
+            s,
+            HC_LOWRANK,
+            _brow(c, g.TACT, g.TACT_STRIDE, 32 * s),
+            base=base,
+        )
+        for s in range(UP_STEPS)
+    ]
+
+
+def _up_hn(c, g, layer, hc, src, p_norm, cg, wlive):
+    """This lane's normed streams hn[ct][lane branch 0 / 1][column] of an up task
+    wave: rows t = tcol(ct), branches 2 h and 2 h + 1, columns 4 cg .. 4 cg + 3 (the
+    residual words and rstd in one poll round)."""
+    S, nct = c.S, c.NCT
+    j0 = cg * UP_COLS
+    r_wn = rsrc(c.ptr(layer, p_norm))
+    brs = [c.h * 2, c.h * 2 + 1]
+    wns = [_quad_f32(_ld2(r_wn, (b * HIDDEN + j0) // 2)) for b in brs]
+    kind, haddr = src[0], src[1]
+    mixd = c.mb(layer, hc + ".mixd")
+    one = fx.Float32(1.0)
+    hn = []
+    for ct in range_constexpr(nct):
+        t = c.tcol(ct)
+        okt = wlive & (c.m + 16 * ct < S)
+        hspecs = [
+            (haddr, t * (HC_DIM // 2) + (b * HIDDEN + j0) // 2, 2, okt) for b in brs
+        ]
+        # the lane's two branches' rstd are adjacent pairs: one load
+        rspec = (mixd, (GATE_SLOT * S + t) * HC_LOWRANK + RSTD_PAIR + brs[0], 2, okt)
+        if kind == "mb":
+            got = c.poll(hspecs + [rspec])
+            hq = [_quad_f32(got[bi]) for bi in range(2)]
+            rs = [got[2][bi].bitcast(fx.Float32) for bi in range(2)]
+        else:
+            if kind == "global":
+                r_h = rsrc(haddr)
+                hq = [_quad_f32(_ld2(r_h, sp[1])) for sp in hspecs]
+            else:
+                hv = h_quads(c, src, [(t, j0 // 4)])[0]
+                hq = [[hv[e] for e in range(4)]] * 2
+            got = c.poll([rspec])
+            rs = [got[0][bi].bitcast(fx.Float32) for bi in range(2)]
+        # pinned (an opaque move): LLVM would otherwise sink the norm below the
+        # barrier, into the part that runs after the partials have arrived
+        hn.append(
+            [
+                [
+                    _pin(bf16_round(hq[bi][e] * rs[bi] * (one + wns[bi][e])))
+                    for e in range(4)
+                ]
+                for bi in range(2)
+            ]
+        )
+    return hn
+
+
+@flyc.jit
+def _up_stage_tt(c, g, mixd, tl, tlp):
+    """LDS TACT [S][320] bf16 := tt = bf16(silu(d / 4)), d the sum of the 4 branch
+    partials of a value (``mixd`` pairs 4 v .. 4 v + 3, v = t * 320 + i; summed in
+    branch order). Load p (thread p, rounds of 512) is the two pairs of branches
+    2 (p % 2), + 1 of value p // 2: a lane pair (l, l ^ 1) holds a value, a lane quad
+    the bf16 pair (i, i + 1), which its first lane stores. ``TT_CHUNK`` loads a lane
+    a poll round. Ends with the barrier."""
+    S = c.S
+    nl = 2 * S * HC_LOWRANK  # loads: two a value
+    ni = (nl + THREADS - 1) // THREADS
+    for i0 in range_constexpr(0, ni, TT_CHUNK):
+        ii = range(i0, min(i0 + TT_CHUNK, ni))
+        ps = [c.tid + i * THREADS for i in ii]
+        oks = [p < nl for p in ps]
+        got = c.poll([(mixd, 2 * ps[j], 2, oks[j]) for j in range(len(ii))], TT_CHUNK)
+        if const_expr(i0 == 0 and TL_DARR in tlp):
+            c.stamp(tl + TL_DARR)
+        for j in range_constexpr(len(ii)):
+            w0 = got[j][0].bitcast(fx.Float32)
+            w1 = got[j][1].bitcast(fx.Float32)
+            # the even lane: branches 0, 1 (its own load), then 2, 3 (its neighbour's)
+            d = ((w0 + w1) + xshfl(w0, 1)) + xshfl(w1, 1)
+            a = d * (1.0 / HC)
+            y = a * sigmoid(a)
+            yn = xshfl(y, 2)  # value v + 1: the other element of the bf16 pair
+            if oks[j] & ((c.lane & 3) == 0):
+                v = ps[j] >> 1
+                t = v // HC_LOWRANK
+                fx.ptr_store(
+                    bf16_pair(y, yn),
+                    c.xs + (g.TACT + t * g.TACT_STRIDE + _div(v - t * HC_LOWRANK, 2)),
+                )
+    c.barrier()
+
+
+@flyc.jit
+def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
+    """The up projection of the wave's 4 columns x 4 branches (10 chained WMMAs), the
+    sigmoid gate, the product with hn and the branch mean, all in the wave: lane
+    (n, h) holds row t = n of branches 2 h (accumulator VGPRs 0..3) and 2 h + 1
+    (4..7), lane ^ 16 the other two branches. Lanes h = 0 publish."""
+    S, nct = c.S, c.NCT
+    j0 = cg * UP_COLS
+    acc = _chain(c, units, nct)
+    for ct in range_constexpr(nct):
+        t = c.m + 16 * ct
+        part = []
+        for e in range_constexpr(UP_COLS):
+            p0 = sigmoid(acc[ct][e]) * hn[ct][0][e]
+            p1 = sigmoid(acc[ct][UP_COLS + e]) * hn[ct][1][e]
+            s2 = p0 + p1
+            part.append((s2 + xshfl(s2, 16)) * (1.0 / HC))
+        if wlive & (t < S) & (c.h == 0):
+            for e in range_constexpr(UP_COLS // 2):
+                i = t * (HIDDEN // 2) + j0 // 2 + e
+                c.put_bf(mixx, i, part[2 * e], part[2 * e + 1], False)
+                if const_expr(x_out is not None):
+                    bo.buffer_store(
+                        bf16_pair(part[2 * e], part[2 * e + 1]).bitcast(fx.Int32),
+                        rsrc(x_out),
+                        i,
+                    )
+
+
+@flyc.jit
+def _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, u, tl, tlp):
+    """Up task ``u`` of this CTA: wave w takes output columns [4 cg, 4 cg + 4), cg =
+    u * 16 + w, of the 4 branches."""
+    mixd, mixx = c.mb(layer, hc + ".mixd"), c.mb(layer, hc + ".mixx")
+    cg = u * WAVES + c.wave
+    wlive = cg < UP_GROUPS
+    cg = wlive.select(cg, fx.Int32(0))
+    units = _up_units(c, g, layer, p_up, cg, wlive)
+    hn = _up_hn(c, g, layer, hc, src, p_norm, cg, wlive)
+    _up_stage_tt(c, g, mixd, tl, tlp)
+    if const_expr(TL_TT in tlp):
+        c.stamp(tl + TL_TT)
+    _up_finish(c, g, mixx, x_out, units, hn, cg, wlive)
+    if const_expr(TL_X in tlp):
+        c.stamp(tl + TL_X)
+
+
+# ====================================================================== the stage
+@flyc.jit
+def stage_mix(
+    c,
+    layer,
+    hc,
+    src,
+    p_norm,
+    p_down,
+    p_up,
+    p_inj=None,
+    x_out=None,
+    base=0,
+    mode="die",
+    tl=TL_MIX,
+    tlp=TL_ALL,
+):
+    """The HC mixer site ``hc`` ("a" / "m") of pointer-table row ``layer``:
+    x[t] = mean_b sigmoid(W_up silu(W_down hn[t] / 4))_b * hn[t]_b -> mailbox
+    ``<hc>.mixx`` [S][2560] (bf16 pairs), and the combine gate of the site's later
+    ``combine_rows`` -> ``<hc>.injp`` slot 9.
+
+    ``src``: the residual streams, ``(kind, addr, ssq_kind, ssq_addr, nparts)`` (kind
+    "mb" / "global") or ``("embed", table)`` (``base.py``, residual sources).
+    ``p_norm`` / ``p_down`` / ``p_up`` / ``p_inj``: the site's ``layout.P_HC*`` slots;
+    ``p_inj=None``: no combine (the final mixer). ``x_out``: a global bf16 [S][2560]
+    buffer that also gets x (the final mixer's ``G_FIN_OUT``). ``base`` / ``mode``:
+    the placement of the site's ``mix_geom(S).TASKS`` = 124 tasks (84 down tasks,
+    then 40 up tasks): with "die" they fill consecutive slots of one cache die when
+    ``base % 128 <= 4``. ``tl`` / ``tlp``: first timeline point and the enabled
+    points of the site's stamps (a stamping build)."""
+    g = mix_geom(c.S, p_inj is not None)
+    k = c.placed(base, mode)
+    if k < g.D:
+        _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp)
+    if (k >= g.D) & (k < g.TASKS):
+        _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, k - g.D, tl, tlp)
+
+
+# ====================================================================== combine
+def _add(a, b):
+    return a + b
+
+
+@flyc.jit
+def combine_fetch(c, layer, hc, src, rg, q=None, tpt=THREADS, live=None):
+    """First half of ``combine_rows``: the inputs that do not depend on the block
+    output, i.e. each thread's residual word and combine gate (one poll round a
+    round of ``tpt`` threads). A producer whose waves are free before its block
+    output exists calls this early and ``combine_apply`` once it has the output.
+    -> ``pre``: a tuple a round, for ``combine_apply`` only."""
+    S = c.S
+    assert tpt % WAVE == 0
+    injp = c.mb(layer, hc + ".injp")
+    q0 = c.tid if q is None else q
+    nq = 32 * S
+    pre = []
+    for i in range_constexpr((nq + tpt - 1) // tpt):
+        qq = q0 + i * tpt
+        # wave-uniform: a wave is one row, the waves past the rows skip
+        wok = uniform(qq) < nq
+        if const_expr(live is not None):
+            wok = wok & live
+        qc = fx.min(qq, nq - 1)
+        t = _div(qc, 32)
+        b = _div(_mod(qc, 32), 8)
+        p = _mod(qc, 8)
+        row = b * HIDDEN + rg * 16 + p * 2
+        hi = t * (HC_DIM // 2) + row // 2
+        hw = fx.Int32(0)
+        gt = fx.Float32(0.0)
+        if wok:
+            gspec = (injp, (GATE_SLOT * S + t) * HC + b, 1)
+            # one poll round: the residual word and the gate
+            if const_expr(src[0] == "mb"):
+                got = c.poll([(src[1], hi, 1), gspec])
+                hw, gt = got[0][0], got[1][0].bitcast(fx.Float32)
+            else:
+                hw = h_words(c, src, t, [row // 2])[0]
+                gt = c.poll([gspec])[0][0].bitcast(fx.Float32)
+        pre.append((wok, t, b, p, hi, hw, gt))
+    return pre
+
+
+@flyc.jit
+def combine_apply(c, pre, rg, block_val, dst, dst_ssq, out_global=False):
+    """Second half of ``combine_rows`` (same ``rg`` and threads as the
+    ``combine_fetch`` that returned ``pre``): the new streams and their partials."""
+    for i in range_constexpr(len(pre)):
+        wok, t, b, p, hi, hw, gt = pre[i]
+        if wok:
+            h0, h1 = bf2_f32(hw)
+            v0, v1 = block_val(p, t)
+            # SGLang's block output is a bf16 tensor, and its combine kernel contracts
+            # the multiply-add (hipcc): bf16(fma(gate, bf16(y), h))
+            o0 = bf16_round(fmath.fma(gt, bf16_round(v0), h0))
+            o1 = bf16_round(fmath.fma(gt, bf16_round(v1), h1))
+            ss = o0 * o0 + o1 * o1
+            for off in (4, 2, 1):
+                ss = xred(ss, off, _add)
+            c.put_bf(dst, hi, o0, o1)
+            if const_expr(out_global):
+                bo.buffer_store(bf16_pair(o0, o1).bitcast(fx.Int32), rsrc(c.h_out), hi)
+            if p == 0:
+                si = (t * HC + b) * LY.NPART + rg
+                c.put(dst_ssq, si, ss)
+                if const_expr(out_global):
+                    bo.buffer_store(ss, rsrc(c.gptr(LY.G_HOUT_SSQ)), si)
+
+
+@flyc.jit
+def combine_rows(
+    c,
+    layer,
+    hc,
+    src,
+    rg,
+    block_val,
+    dst,
+    dst_ssq,
+    out_global=False,
+    q=None,
+    tpt=THREADS,
+    live=None,
+):
+    """The HC combine of the 16 block-output columns [16 rg, 16 rg + 16) for every row
+    and branch: ``dst[t, b 2560 + 16 rg + r] = bf16(fma(gate[t, b], y[t, 16 rg + r],
+    H))`` (bf16 pairs of mailbox ``dst``), with the gate the site's mixer published
+    (``<hc>.injp`` slot 9), plus the sum of squares of the 16 new values of every
+    (row, branch): partial ``rg`` of ``dst_ssq`` [S][4][160] (fp32), which the next
+    mixer's RMS norm reads instead of a pass over the streams.
+
+    Called by a producer stage for each of its row tiles, on the ``tpt`` threads that
+    share the tile (``q``: the thread's index among them, default the thread id;
+    ``tpt`` a multiple of 32; ``live``: a condition, e.g. an ``Emit``'s). Thread q
+    (rounds of ``tpt``) owns row t = q // 32, branch (q % 32) // 8 and column pair
+    p = q % 8 (a wave = one row; the waves past the rows skip), so a GEMM driver's
+    emitter passes ``q=e.q, tpt=e.tpt``. ``block_val(p, t) -> (v0, v1)``: fp32 block
+    output columns 16 rg + 2 p, + 1 of row t (called only on the waves that hold a
+    row; rounded to bf16 here, as the block output tensor of SGLang's combine is).
+    ``src``: the streams the site's mixer read. ``out_global``: also store the new
+    streams to the launch's ``h_out`` and the partials to ``G_HOUT_SSQ`` (the last
+    layer of a launch).
+
+    = ``combine_fetch`` (the polls) + ``combine_apply``: a producer can run the
+    first before its block output exists."""
+    pre = combine_fetch(c, layer, hc, src, rg, q, tpt, live)
+    combine_apply(c, pre, rg, block_val, dst, dst_ssq, out_global)

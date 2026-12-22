@@ -48,7 +48,10 @@ def _committed_state(kinds: list[str], forward_batch) -> list[tuple]:
         get_token_to_kv_pool,
     )
 
-    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import gdn_cache, ple_states
+    from sgl_amd_mono.qwen38_flash_next import spec
+
+    runner = spec.isa_module("runner")
+    gdn_cache, ple_states = runner.gdn_cache, runner.ple_states
 
     rtp, kvp = get_req_to_token_pool(), get_token_to_kv_pool()
     slots = rtp.get_mamba_indices(forward_batch.req_pool_indices).long()
@@ -125,7 +128,9 @@ PREFIX = "model.language_model."
 CHECKED_LAYERS = {0: "gdn", 1: "gdn", 3: "qsa"}  # a GDN, the PLE and a QSA layer
 SHARED_EXPERT = 512  # fused after the 512 routed experts
 CHECKED_EXPERTS = (0, 255, 511, SHARED_EXPERT)
-# keyed by layer kind: both kinds name their output projection "out"
+# keyed by layer kind: both kinds name their output projection "out" (gfx950; the
+# gfx1250 views name theirs in ``gfx1250/weights.CHECK_SOURCES``: its GDN input
+# projection is one packed tensor of qkv, z, b and a)
 PROJ_SOURCES = {
     "gdn": {
         "ip": ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z"),
@@ -189,8 +194,10 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
     (SGLang's params, its AITER-shuffled experts and FP8 projections un-shuffled)
     against the checkpoint's bytes. A layout SGLang changed would not fault, it
     would produce plausible garbage."""
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import packing
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as views
+    from sgl_amd_mono.common.arch import GFX1250
+    from sgl_amd_mono.qwen38_flash_next import spec
+
+    packing, views = spec.isa_module("packing"), spec.isa_module("weights")
 
     path, layers = _checkpoint_dir(), model.model.layers
     # Native FP8's shared expert is BF16 in the checkpoint, but the fused
@@ -202,10 +209,16 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
         assert kinds[i] == kind, (i, kinds[i])
         layer, p = layers[i], f"{PREFIX}layers.{i}."
         small = views.checkpoint_dict(layer, kind, layer.ple is not None)
-        table = views.GDN_PROJ if kind == "gdn" else views.QSA_PROJ
-        proj = views.proj_params(layer, table, block_fp8=block_fp8)
+        if GFX1250:
+            proj, sources = views.check_views(layer, kind), views.CHECK_SOURCES[kind]
+            moe = views.moe_params(layer.mlp.experts)
+        else:
+            table = views.GDN_PROJ if kind == "gdn" else views.QSA_PROJ
+            proj = views.proj_params(layer, table, block_fp8=block_fp8)
+            sources = PROJ_SOURCES[kind]
+            moe = views.moe_params(layer.mlp.experts, block_fp8=block_fp8)
         names = [p + k for k in small]
-        names += [f"{p}{x}.{y}" for k in proj for x in PROJ_SOURCES[kind][k] for y in proj_fields]  # fmt: skip
+        names += [f"{p}{x}.{y}" for k in proj for x in sources[k] for y in proj_fields]  # fmt: skip
         for e in experts:
             src = _expert_name(e)
             names += [f"{p}{src}.{w}_proj.{y}" for w in ("gate", "up", "down") for y in ("weight", expert_scale)]  # fmt: skip
@@ -216,7 +229,7 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
             if not torch.equal(t.float().reshape(-1), ref[p + k].float().reshape(-1))
         ]
         for k, (w, sc) in proj.items():
-            srcs = PROJ_SOURCES[kind][k]
+            srcs = sources[k]
             ref_w = torch.cat([ref[f"{p}{x}.weight"] for x in srcs])
             if block_fp8:
                 if not torch.equal(w, ref_w):
@@ -232,7 +245,6 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
                 and not got[n:].any()
             ):
                 bad.append(k)
-        moe = views.moe_params(layer.mlp.experts, block_fp8=block_fp8)
         for e in experts:
             src = _expert_name(e)
             got = packing.unshuffle_moe_expert(moe, e, block_fp8=block_fp8)
@@ -244,6 +256,7 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
                 for w in ("gate", "up", "down")
             ]
             bad += [f"expert {e} {n}" for n, g, r in zip(("gate", "up", "down", "gate_s", "up_s", "down_s"), got, want) if not torch.equal(g, r)]  # fmt: skip
+        n_proj = len(proj)
         del ref, proj
         if bad:
             logger.error(
@@ -258,6 +271,6 @@ def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
                 "%d experts equal the checkpoint",
                 i,
                 len(small),
-                len(table),
+                n_proj,
                 len(experts),
             )

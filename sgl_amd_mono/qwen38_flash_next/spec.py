@@ -1,23 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next (SGLang's Qwen4-Exp) on gfx950: the monokernel spec and its
-forward (RFC #43949).
+"""Qwen3.8-Flash-Next (SGLang's Qwen4-Exp) on gfx950 and gfx1250: the monokernel
+spec and its forward (RFC #43949).
+
+The kernels, their layouts and the host runner live in one directory an ISA
+(``gfx950/``, ``gfx1250/``), chosen once here from ``common/arch.py`` (``ISA``);
+what differs between the two is listed at ``GFX1250`` below.
 
 SGLang's runtime switches the model's forward at attach: a routed NEXTN verify
 step (4 tokens per request, one draft chain) runs ``_Built.forward`` here,
 which takes and returns what ``Qwen4ExpForConditionalGeneration.forward`` does.
-The whole model runs in 13 launches (``gfx950/runner.py``): layer 0 behind the
+The whole model runs in 13 launches (``<isa>/runner.py``): layer 0 behind the
 prelude (the token embedding and the PLE n-gram history), layers 1-3 behind layer
 1's PLE, then 11 launches of 3 Gated DeltaNet + 1 QSA layers, the last followed by
 the model-level hyper-connection mixer. SGLang's logits processor closes the step,
 and the residual streams after the last layer are the hidden states the MTP draft
 reads, as SGLang's forward hands them on.
 
-The kernels read SGLang's weights in place, except the copies logged at startup:
-the hyper-connection mixers and the router (with the shared expert's gate) packed
-for the MFMA tiles, the GDN layers' A (-exp(A_log)), dt_bias and gated-norm weight
-in f32, the Quark FP8 projections SGLang keeps row-major (in_proj_ba: N is not a
-multiple of 64) zero-padded in AITER's shuffle, the PLE projections packed, and
-the PLE n-gram metadata as one table. The bf16 RoPE table is SGLang's own cast.
+The kernels read SGLang's weights in place, except the copies logged at startup.
+On gfx950: the hyper-connection mixers and the router (with the shared expert's
+gate) packed for the MFMA tiles, the GDN layers' A (-exp(A_log)), dt_bias and
+gated-norm weight in f32, the Quark FP8 projections SGLang keeps row-major
+(in_proj_ba: N is not a multiple of 64) zero-padded in AITER's shuffle, the PLE
+projections packed, and the PLE n-gram metadata as one table; the bf16 RoPE table
+is SGLang's own cast. On gfx1250 only the PLE n-gram metadata table is a copy:
+every weight is read as SGLang loaded it (``gfx1250/weights.py``), the RoPE table
+is SGLang's F32 one.
 
 A request's verify rows write its draft tokens' KV, index keys and per-token
 GDN, PLE and n-gram states, as SGLang's verify does: request slot r owns row r of
@@ -31,6 +38,7 @@ states (``check.py``); the bounds in ``NUMERICS`` come from these runs.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import logging
 import os
@@ -56,6 +64,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen38_flash_next import (
     FP8_MAX_R,
@@ -67,13 +76,34 @@ from sgl_amd_mono.qwen38_flash_next import (
 
 logger = logging.getLogger(__name__)
 
-MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
+# The ISA directory of this process's kernels, layouts and runner. A process
+# builds for one ISA (``common/arch.py``), so the choice is made once, here.
+ISA = "gfx1250" if GFX1250 else "gfx950"
+# What the gfx1250 (MI455) kernels are built for, where it differs from gfx950:
+# * requests a launch: 1..GFX1250_MAX_R (the stages are written for S = 4 R rows up
+#   to 32; raising this constant is the whole change once the wider launches are
+#   validated);
+# * the Quark MXFP4 checkpoint only (no native block-FP8 launches);
+# * BF16 GDN SSM states only (--mamba-ssm-dtype bfloat16);
+# * an 8-slot QSA index-key ring (SGLang's size for 4 verify rows), checked against
+#   the live pool at a batch size's first step (``gfx1250/runner.py``);
+# * SGLang's QSA MTP index sharing stays on: the draft extend launch publishes the
+#   selection, the draft decode launches reuse it (``draft.py``).
+GFX1250_MAX_R = 2
+MAX_R = GFX1250_MAX_R if GFX1250 else 8  # requests a launch takes at most
 TOKENS = 4  # rows a request: NEXTN's 3 draft steps + 1
 TP = 1
-# the verify widths: whole requests of 4 rows, up to 8 (32 rows)
+# the verify widths: whole requests of 4 rows, up to MAX_R
 WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
-# the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
-SSM_DTYPES = (torch.float32, torch.bfloat16)
+# the kernel's GDN SSM state dtypes (``<isa>/config.MonoBuild.ssm_bf16``)
+SSM_DTYPES = (torch.bfloat16,) if GFX1250 else (torch.float32, torch.bfloat16)
+
+
+def isa_module(name: str):
+    """Module ``name`` (weights, runner, packing, layout, config) of this process's
+    ISA directory."""
+    return importlib.import_module(f"sgl_amd_mono.qwen38_flash_next.{ISA}.{name}")
+
 
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
@@ -164,7 +194,7 @@ SGLANG_READS = {
         '"attn_cp_size"',
         '"moe_ep_size"',
     ),
-    "srt/layers/rotary_embedding/base.py": ("cos_sin_cache_as",),
+    "srt/layers/rotary_embedding/base.py": ("cos_sin_cache_as", '"cos_sin_cache"'),
     "srt/layers/vocab_parallel_embedding.py": ("weight",),
     "srt/models/qwen3_5.py": (
         "layers",
@@ -207,7 +237,10 @@ SGLANG_READS = {
 # wide, so the bounds catch row, slot or request mix-ups, garbage layouts and NaN,
 # not a subtly wrong layer. Worst row per step, median / p1 or p99 of 364 steps
 # (bs 1-8, triton), worst of 11,824 steps (triton and aiter), and of SGLang
-# against itself (an input 1 bf16 ulp off moves SGLang's own hidden rel up to 3.1):
+# against itself (an input 1 bf16 ulp off moves SGLang's own hidden rel up to 3.1).
+# These are gfx950's measurements. The gfx1250 launches are built stage by stage
+# against SGLang's own ops (bitwise where SGLang is deterministic); the same
+# bounds are declared for them until check mode has run on MI455.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -258,13 +291,22 @@ def _block_fp8(hf_config) -> bool | None:
 
 
 _QUANTIZATION_REASON = (
-    "needs the Quark MXFP4 checkpoint or native FP8 with dynamic activations "
+    "needs the Quark MXFP4 checkpoint"
+    if GFX1250
+    else "needs the Quark MXFP4 checkpoint or native FP8 with dynamic activations "
     "and 128x128 weight blocks"
 )
 
 
+def _supported_format(hf_config) -> bool | None:
+    """``_block_fp8`` restricted to the formats this ISA's kernels read: None for
+    any other (gfx1250 has no native block-FP8 launches)."""
+    block_fp8 = _block_fp8(hf_config)
+    return None if GFX1250 and block_fp8 else block_fp8
+
+
 def _serving_max_reqs(hf_config) -> int:
-    return FP8_MAX_R if _block_fp8(hf_config) else MAX_R
+    return min(MAX_R, FP8_MAX_R) if _block_fp8(hf_config) else MAX_R
 
 
 class _FlashNextMonoSpec(MonoSpec, frozen=True):
@@ -307,13 +349,18 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "layer_types: the kernel runs 3 linear-attention layers, then a "
             "full-attention one, over 48 layers"
         )
-    if _block_fp8(hf_config) is None:
+    if _supported_format(hf_config) is None:
         reasons.append(_QUANTIZATION_REASON)
     dtypes = mamba2_state_dtype(hf_config)
     if dtypes.conv != torch.bfloat16 or dtypes.temporal not in SSM_DTYPES:
         reasons.append(
             f"GDN states conv {dtypes.conv}, SSM {dtypes.temporal}: the kernel "
-            "reads a bf16 conv state and an f32 or bf16 SSM state"
+            "reads a bf16 conv state and "
+            + (
+                "a bf16 SSM state (--mamba-ssm-dtype bfloat16)"
+                if GFX1250
+                else "an f32 or bf16 SSM state"
+            )
         )
     reasons += _context_reason(
         getattr(cfg, "context_length", None)
@@ -327,9 +374,8 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.runtime_context import get_parallel, process_model_config
 
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
-
-    block_fp8 = _block_fp8(hf_config)
+    weights = isa_module("weights")
+    block_fp8 = _supported_format(hf_config)
     if block_fp8 is None:
         return [_QUANTIZATION_REASON]
     m, p = model.model, get_parallel()
@@ -367,9 +413,34 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         or not emb.is_contiguous()
     ):
         reasons.append("the token embedding must be one contiguous bf16 table")
-    if not hasattr(getattr(m.layers[3], "rotary_emb", None), "cos_sin_cache_as"):
-        reasons.append("layer 3: no rotary embedding with a bf16 cos / sin table")
+    reasons += _rope_reasons(getattr(m.layers[3], "rotary_emb", None))
     return reasons + _context_reason(process_model_config().context_len)
+
+
+def _rope_reasons(rope) -> list[str]:
+    """The RoPE table the launches read: on gfx950 SGLang's bf16 cast of it, on
+    gfx1250 the F32 table SGLang's own gfx1250 kernels read."""
+    if not GFX1250:
+        if not hasattr(rope, "cos_sin_cache_as"):
+            return ["layer 3: no rotary embedding with a bf16 cos / sin table"]
+        return []
+    table = getattr(rope, "cos_sin_cache", None)
+    if (
+        not isinstance(table, torch.Tensor)
+        or table.dtype != torch.float32
+        or table.dim() != 2
+        or table.shape[1] != 64
+        or not table.is_contiguous()
+    ):
+        return ["layer 3: no rotary embedding with an F32 [positions, 64] cos / sin table"]  # fmt: skip
+    return []
+
+
+def _cos_sin(rope):
+    """() -> the RoPE table the launches read (``_rope_reasons``)."""
+    if GFX1250:
+        return lambda: rope.cos_sin_cache
+    return lambda: rope.cos_sin_cache_as(torch.bfloat16)
 
 
 class _Built:
@@ -427,13 +498,14 @@ class _Built:
 
 def _build(model, hf_config, ctx) -> _Built:
     from sgl_amd_mono.common import guard
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
-    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import VerifyRunner
+
+    weights = isa_module("weights")
+    VerifyRunner = isa_module("runner").VerifyRunner
 
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Qwen3.8-Flash-Next monokernel: build inside a capture")
     t, m = _text(hf_config), model.model
-    block_fp8 = _block_fp8(hf_config)
+    block_fp8 = _supported_format(hf_config)
     assert block_fp8 is not None
     kinds = _kinds(t)
     params = weights.param_ptrs(model)
@@ -452,8 +524,8 @@ def _build(model, hf_config, ctx) -> _Built:
         final=final,
         ngram=ngram,
         embed_w=m.embed_tokens.weight,
-        # SGLang's bf16 cast of its RoPE table, kept while the table is
-        cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
+        # SGLang's RoPE table (gfx950: its bf16 cast), kept while the table is
+        cos_sin=_cos_sin(rope),
         ntok=TOKENS,
         max_reqs=_serving_max_reqs(hf_config),
         eos_token_id=int(t.eos_token_id),
@@ -482,9 +554,7 @@ def _build(model, hf_config, ctx) -> _Built:
 
 SPEC = _FlashNextMonoSpec(
     name="qwen38_flash_next_hip",
-    devices={
-        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
-    },
+    devices={ISA: DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)},
     # the launches serve NEXTN target verify steps only
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     requires=Requirements(

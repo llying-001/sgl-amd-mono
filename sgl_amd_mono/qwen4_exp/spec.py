@@ -22,6 +22,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.qwen4_35b_a3b import spec as a3b
 from sgl_amd_mono.qwen38_flash_next import spec as q38
 
+# the ISA this process builds kernels for (one a process, ``common/arch.py``)
+ISA = q38.ISA
+
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -82,6 +85,9 @@ def _requirement_reasons(spec: MonoSpec, cfg, hf_config) -> list[str]:
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     spec = model_spec(hf_config).SPEC
+    if ISA not in spec.devices:
+        # the family serves this ISA for Flash-Next; the checkpoint is the other model
+        return [f"{spec.name} has no kernels for {ISA} (its devices: {sorted(spec.devices)})"]  # fmt: skip
     reasons = _requirement_reasons(spec, cfg, hf_config)
     if spec.config_disable_reasons is not None:
         reasons += spec.config_disable_reasons(cfg, hf_config)
@@ -89,7 +95,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 
 
 def _model_disable_reasons(model, hf_config, copies) -> list[str]:
-    return model_spec(hf_config).SPEC.model_disable_reasons(model, hf_config, copies)
+    spec = model_spec(hf_config).SPEC
+    if ISA not in spec.devices:
+        return [f"{spec.name} has no kernels for {ISA}"]
+    return spec.model_disable_reasons(model, hf_config, copies)
 
 
 def _build(model, hf_config, ctx):

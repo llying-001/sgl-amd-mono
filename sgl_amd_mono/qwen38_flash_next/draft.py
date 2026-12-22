@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next's MTP draft on gfx950: its spec and forward (RFC #43949).
+"""Qwen3.8-Flash-Next's MTP draft on gfx950 and gfx1250: its spec and forward
+(RFC #43949). The ISA directory is the target spec's (``spec.ISA``).
 
 The NEXTN draft runs its own steps: a draft extend of R requests x 4 rows
 (DRAFT_EXTEND_V2) and the chain's draft decode steps of R x 1 (DECODE on the
@@ -17,21 +18,23 @@ routes a draft's own steps.
 
 Every draft extend and draft decode step at a covered width runs the launch: one
 the launch cannot read raises instead of running SGLang's forward; larger steps
-run SGLang's forward. The FP8 draft shares QSA indices with SGLang when the
-backend enables sharing. The MXFP4 draft does not publish shared indices, so
-``_build`` disables sharing for it. SGLang's capture check never sees a draft
+run SGLang's forward. The gfx950 FP8 draft and the gfx1250 draft share QSA indices
+with SGLang when the backend enables sharing (the draft extend launch publishes
+each request's selection to SGLang's buffer, the draft decode launches reuse it,
+as SGLang's own draft does). The gfx950 MXFP4 draft does not publish shared
+indices, so ``_build`` disables sharing for it. SGLang's capture check never sees a draft
 step, so this module logs each draft key the first time it launches. Check mode
 (``SGLANG_AMD_MONO_CHECK``) does not cover the draft yet, and fault injection arms
 the target's launches only.
 
-A draft step is one launch (``gfx950/runner.DraftRunner``): the MTP input fusion
+A draft step is one launch (``<isa>/runner.DraftRunner``): the MTP input fusion
 (the token embedding and the target's hyper-connection hidden states, each
 normalized and projected), the QSA decoder layer and the draft's mixer;
 ``_Draft.forward`` returns what ``Qwen4ExpForCausalLMMTP.forward`` does. The
 weights are SGLang's, read in place, except the copies logged at startup: the
 hyper-connection mixers, router and input-fusion projections packed for the MFMA
 tiles, and the Quark FP8 projections SGLang keeps row-major, zero-padded in AITER's
-shuffle.
+shuffle (gfx950; the gfx1250 launch reads everything in place).
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen38_flash_next import HF_CONFIG
 from sgl_amd_mono.qwen38_flash_next import spec as target
@@ -143,9 +147,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         return []  # not this launch's model: _build keeps SGLang's forward
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
-
-    block_fp8 = target._block_fp8(hf_config)
+    weights = target.isa_module("weights")
+    block_fp8 = target._supported_format(hf_config)
     if block_fp8 is None:
         return [target._QUANTIZATION_REASON]
     reasons = []
@@ -212,6 +215,12 @@ class _Draft:
         self.seen: set = set()
         self.backend_checked: set = set()
 
+    @property
+    def shares_indices(self) -> bool:
+        """Whether the launches publish and reuse SGLang's shared QSA selection:
+        the gfx950 FP8 draft, and every gfx1250 draft."""
+        return bool(self.runner.block_fp8) or GFX1250
+
     def takes(self, forward_batch, input_embeds=None) -> bool:
         """Whether the launch runs this step: static properties of the step only
         (mode, batch size, rows, the hidden-state buffer), so graph-capture safe.
@@ -219,10 +228,8 @@ class _Draft:
         A draft extend or draft decode of 1 to ``max_reqs`` requests the launch
         cannot read raises, eager or in capture: SGLang's forward must not run a
         draft step the launch serves (see the module docstring)."""
-        from sgl_amd_mono.qwen38_flash_next.gfx950.runner import (
-            HC_DIM,
-            draft_eligible,
-        )
+        runner = target.isa_module("runner")
+        HC_DIM, draft_eligible = runner.HC_DIM, runner.draft_eligible
 
         r, fb = self.runner, forward_batch
         hidden = None if fb.spec_info is None else fb.spec_info.hidden_states
@@ -260,7 +267,7 @@ class _Draft:
                 f"backend in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's "
                 f"is {backend!r}"
             )
-        if not self.runner.block_fp8 and _mtp_sparse_indices() is not None:
+        if not self.shares_indices and _mtp_sparse_indices() is not None:
             raise ValueError(
                 f"monokernel {SPEC.name}: this {mode} step's QSA "
                 "backend shares one sparse selection across the MTP draft steps "
@@ -276,7 +283,7 @@ class _Draft:
         if key not in self.seen:
             self.seen.add(key)
             logger.info("monokernel qwen38_flash_next MTP draft runs %s", key)
-        state = _mtp_sparse_indices() if self.runner.block_fp8 else None
+        state = _mtp_sparse_indices() if self.shares_indices else None
         buffers = (state.indices, state.captured_len) if state is not None else None
         x, hc = self.runner.launch(fb, fb.spec_info.hidden_states, buffers)
         out = lm.logits_processor(input_ids, x, lm.lm_head, fb)
@@ -332,8 +339,6 @@ class _Standard:
 
 
 def _build(model, hf_config, ctx):
-    import torch
-
     mismatch = _shape_mismatch(hf_config)
     if mismatch:
         logger.info(
@@ -342,12 +347,12 @@ def _build(model, hf_config, ctx):
         )
         return _Standard(model)
 
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
-    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
+    weights = target.isa_module("weights")
+    DraftRunner = target.isa_module("runner").DraftRunner
 
-    block_fp8 = target._block_fp8(hf_config)
+    block_fp8 = target._supported_format(hf_config)
     assert block_fp8 is not None
-    if not block_fp8:
+    if not block_fp8 and not GFX1250:
         _turn_off_mtp_index_share(hf_config)
     params = weights.param_ptrs(model)
     views = weights.mtp_views(model, ctx.copies, params, block_fp8=block_fp8)
@@ -356,7 +361,7 @@ def _build(model, hf_config, ctx):
     runner = DraftRunner(
         views=views,
         embed_w=model.model.embed_tokens.weight,
-        cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
+        cos_sin=target._cos_sin(rope),
         layer_id=layer.attn.layer_id,
         ntok_extend=target.TOKENS,
         max_reqs=target._serving_max_reqs(hf_config),
@@ -385,7 +390,7 @@ def _build(model, hf_config, ctx):
 SPEC = MonoSpec(
     name="qwen38_flash_next_mtp_draft_hip",
     devices={
-        "gfx950": DeviceLimits(
+        target.ISA: DeviceLimits(
             widths=tuple(range(1, target.MAX_R * target.TOKENS + 1)),
             tp_sizes=(target.TP,),
             resident_blocks=BLOCKS,
