@@ -797,6 +797,9 @@ class _OracleStage:
         b = self.bench
         b.publish(*self.inputs, tag=tag)
         if self.stage == "out_proj":
+            # the producers' partials: with many rows the scales come from them
+            og = b.regions["og"].value.reshape(self.S, -1)
+            b.host.publish(0, "og_amax", R.og_amax_parts(og, b.kind), tag=tag)
             b.host.publish(
                 0, "a.injp", self.gate, 0, P.COMBINE_GATE_SLOT * self.S * R.HC, tag
             )
