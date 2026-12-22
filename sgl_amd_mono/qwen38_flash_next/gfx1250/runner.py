@@ -190,9 +190,20 @@ class _Base:
     def _hold(self, t: torch.Tensor) -> None:
         self._held[t.data_ptr()] = t
 
-    def _scratch(self, nbytes: int) -> torch.Tensor:
-        """The hand-off mailboxes: zeroed once (every tag stale), never cleared."""
-        return torch.zeros(nbytes // 4, dtype=torch.int32, device=self.device)
+    def _scratch(self, n_layers: int, widths) -> dict:
+        """The hand-off mailboxes of the launches of up to ``n_layers`` layers, (rows,
+        requests) -> buffer: zeroed once (every tag stale), never cleared. A width has a
+        buffer of its own: the attention's P words carry no tag (``stages/qsa_attn.py``),
+        and where they lie another row count's layout has the tags of a region it polls.
+        A word left there would pass for the tag of the step whose tag has its value."""
+        return {
+            (T, R): torch.zeros(
+                LY.scratch_layout(n_layers, T, R)[1] // 4,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            for T, R in widths
+        }
 
     def _launch(self, key: MonoBuild, *args) -> None:
         """Launch ``key`` on the current stream through its compiled function
@@ -317,13 +328,10 @@ class VerifyRunner(_Base):
         self.L, self.max_reqs = int(ntok), int(max_reqs)
         self.plans = launch_plans(kinds)
         S = self.max_reqs * self.L
-        # one scratch for every R: a launch only accepts pairs tagged with its own
-        # (step, launch) epoch
-        nbytes = max(
-            LY.scratch_layout(4 + 2, r * self.L, r)[1]
-            for r in range(1, self.max_reqs + 1)
+        # a launch only accepts pairs tagged with its own (step, launch) epoch
+        self.scratch = self._scratch(
+            4 + 2, [(r * self.L, r) for r in range(1, self.max_reqs + 1)]
         )
-        self.scratch = self._scratch(nbytes)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.h_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
         self.ssq_bufs = [
@@ -583,6 +591,7 @@ class VerifyRunner(_Base):
         if S > MAX_T:
             raise ValueError(f"Qwen3.8-Flash-Next monokernel: {S} rows past {MAX_T}")
         tables, keys = self.prepare_step(fb, pos)
+        scratch = self.scratch[S, int(fb.batch_size)]
         h = self.h_bufs[1]  # unused by the prelude launch, which embeds the tokens
         for i, key in enumerate(keys):
             out = self.h_bufs[i % 2]
@@ -591,7 +600,7 @@ class VerifyRunner(_Base):
                 h.data_ptr(),
                 out.data_ptr(),
                 tables[i].data_ptr(),
-                self.scratch.data_ptr(),
+                scratch.data_ptr(),
                 self.epoch.data_ptr(),
                 i,
             )
@@ -624,12 +633,10 @@ class DraftRunner(_Base):
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
         S = self.max_reqs * self.L_ext
-        nbytes = max(
-            LY.scratch_layout(1 + 2, r * t, r)[1]
-            for r in range(1, self.max_reqs + 1)
-            for t in (1, self.L_ext)
+        self.scratch = self._scratch(
+            1 + 2,
+            [(r * t, r) for r in range(1, self.max_reqs + 1) for t in (1, self.L_ext)],
         )
-        self.scratch = self._scratch(nbytes)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.x_buf = torch.empty(S, HIDDEN, **bf16)
         # draft step i + 1 reads step i's output: a step writes the buffer its
@@ -755,7 +762,7 @@ class DraftRunner(_Base):
             0,
             hc.data_ptr(),
             table.data_ptr(),
-            self.scratch.data_ptr(),
+            self.scratch[build.rows, build.nreq].data_ptr(),
             self.epoch.data_ptr(),
             0,
         )
