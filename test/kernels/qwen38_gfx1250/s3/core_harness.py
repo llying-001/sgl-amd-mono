@@ -247,7 +247,7 @@ class CoreCase:
 
     def reset_outputs(self):
         """Forget the previous launch's outputs and scratch writes."""
-        for name in ("og", "og_amax", "ssq"):
+        for name in ("og", "og_amax"):
             self.host.region(0, name).zero_()
         self.issm.fill_(7.0)
         self.icw.fill_(7.0)
@@ -259,11 +259,7 @@ class CoreCase:
         h, S, R = self.host, self.S, self.key.nreq
         tag = LY.launch_tag(h.step if step is None else step, 0)
         n = S * gdn_core.CORE_TASKS
-        og, am, sq = (
-            h.region(0, "og"),
-            h.region(0, "og_amax")[:n],
-            h.region(0, "ssq")[:n],
-        )
+        og, am = h.region(0, "og"), h.region(0, "og_amax")[:n]
         assert og.shape[0] == S * gdn_core.OG_PAIRS, og.shape
         win = self.icw[:R]
         if win.dim() == 4:  # dense [R, L, C, 3] -> the deduplicated row [R, C, L + 2]
@@ -271,10 +267,9 @@ class CoreCase:
         return {
             "og": og[:, 0].contiguous().view(BF16).reshape(S, -1),
             "og_amax": am[:, 0].contiguous().view(torch.float32).reshape(S, -1),
-            "ssq": sq[:, 0].contiguous().view(torch.float32).reshape(S, -1),
             "snap": self.issm[:R],
             "win": win,
-            "tags": all(bool((x[:, 1] == tag).all()) for x in (og, am, sq)),
+            "tags": all(bool((x[:, 1] == tag).all()) for x in (og, am)),
         }
 
     def untouched(self):

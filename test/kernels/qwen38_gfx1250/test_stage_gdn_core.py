@@ -12,10 +12,10 @@ Cross-check and coverage beyond the fixtures (the package's own reference):
 * the torch reference (``s3/ref.py``) is SGLang's verify, bit for bit: ``causal_conv1d_update``,
   ``fused_sigmoid_gating_delta_rule_update`` with per-token snapshots and the gated RMS norm are
   run on random pools and every output and state write is compared;
-* the stage launch equals the reference **bitwise** (og, og_amax, ssq, the four bf16 state
+* the stage launch equals the reference **bitwise** (og, og_amax, the four bf16 state
   snapshots of every request, the conv windows), eager and under CUDA-graph replay, with inputs
-  published before the launch and arriving during it (re-polls), in every layout of the stage
-  (a unit split over 2 / 4 CTAs, one unit a CTA, two units a CTA), up to S = 32, with edge inputs
+  published before the launch and arriving during it (re-polls), in both layouts of the stage
+  (one unit a CTA, two units a CTA), up to S = 32, with edge inputs
   (zero and -0.0 states, the softplus threshold) and a padded request;
 * it writes only its own scratch rows and never a committed state;
 * its latency inside a graph replay against the 6 us budget (printed with the breakdown), back to
@@ -28,7 +28,6 @@ Run (one GPU through gpulock; ``run.sh`` mounts the fixtures):
         python3 -m pytest -q -s -p no:cacheprovider test/kernels/qwen38_gfx1250/test_stage_gdn_core.py
 """
 
-import contextlib
 import os
 import sys
 
@@ -47,7 +46,7 @@ pytestmark = pytest.mark.skipif(
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "s3"))
 
 BUDGET_US = 6.0
-OUTPUTS = ("win", "snap", "og", "og_amax", "ssq")
+OUTPUTS = ("win", "snap", "og", "og_amax")
 
 
 @pytest.fixture(scope="module")
@@ -64,26 +63,11 @@ def _mods():
     return ch, pr, gdn_core
 
 
-@contextlib.contextmanager
-def _options(**opts):
-    """The stage's module options set for a build (``PARTS``); yields the
-    variant name of the launch (``core_launch(variant=)``: another kernel, another cache entry)."""
-    _, _, gc = _mods()
-    old = {k: getattr(gc, k) for k in opts}
-    for k, v in opts.items():
-        setattr(gc, k, v)
-    try:
-        yield "".join(f"{k[:2].lower()}{int(v)}" for k, v in sorted(opts.items()))
-    finally:
-        for k, v in old.items():
-            setattr(gc, k, v)
-
-
 def _check(case, c, what, step=None):
     """The stage's outputs and state writes equal the reference's bits; nothing else was written."""
-    _, pr, gc = _mods()
+    _, pr, _ = _mods()
     out = case.outputs(step)
-    ref = pr.run_ref(c, gc.parts_per_unit(case.key.nreq))
+    ref = pr.run_ref(c)
     assert case.host.error_words() == [0, 0, 0], (what, case.host.error_words())
     assert out["tags"], f"{what}: an output pair without the launch's tag"
     for name in OUTPUTS:
@@ -99,7 +83,7 @@ def _check(case, c, what, step=None):
 
 # ---------------------------------------------------------------- B2's oracle: SGLang's steps
 ORACLE_IN = ("ip",)  # what the stage polls: SGLang's packed in_proj output
-ORACLE_OUT = ("og", "og_amax")  # what it publishes (ssq is the stage's own hand-off)
+ORACLE_OUT = ("og", "og_amax")  # what it publishes
 FIXTURES = pytest.mark.parametrize("name", ["r1", "r2"], ids=["S4", "S8"])
 
 
@@ -232,8 +216,8 @@ def test_reference_is_sglang_bitwise(dev, R):
     [(1, True), (2, True), (1, False), (3, True), (5, True), (6, True), (8, True)],
 )
 def test_core_eager(dev, R, dedup):
-    """S = 4 and 8 (a unit on 2 CTAs), the dense conv-window layout, S = 12 (one unit a CTA;
-    SGLang's other norm tree), 20 (240 CTAs), 24 and 32 (two units a CTA)."""
+    """S = 4 and 8, the dense conv-window layout, S = 12 (SGLang's other norm tree), 20 (240
+    CTAs), 24 and 32 (two units a CTA)."""
     ch, pr, _ = _mods()
     key = ch.make_key(R, dedup=dedup)
     launch = ch.core_launch(key)
@@ -243,24 +227,6 @@ def test_core_eager(dev, R, dedup):
         case.publish()
         case.host.run(launch)
         _check(case, c, f"eager R={R} dedup={dedup} seed={seed}")
-
-
-@pytest.mark.parametrize(
-    "R,opts",
-    [(1, {"PARTS": 1}), (1, {"PARTS": 4}), (2, {"PARTS": 1})],
-)
-def test_core_layout_options(dev, R, opts):
-    """The stage's other layouts at a small batch: one unit a CTA (what R = 3 .. 5 use), a unit
-    on 4 CTAs."""
-    ch, pr, _ = _mods()
-    with _options(**opts) as variant:
-        key = ch.make_key(R)
-        launch = ch.core_launch(key, variant=variant)
-        c = pr.make_case(R, 500 + R, dev)
-        case = ch.CoreCase(key, c)
-        case.publish()
-        case.host.run(launch)
-        _check(case, c, f"R={R} {opts}")
 
 
 @pytest.mark.parametrize("map_i64", [True, False])
@@ -396,7 +362,7 @@ def test_core_code_object(R, tmp_path):
     cf = asm_stats.compile_only(ch.core_launch(ch.make_key(R)))
     st = asm_stats.kernel_stats(cf, f"core_r{R}", str(tmp_path))[0]
     print(
-        f"\nGDN core R={R} ({gc.parts_per_unit(R)} parts a unit, {gc.units_per_cta(R)} units a CTA): "
+        f"\nGDN core R={R} ({gc.units_per_cta(R)} units a CTA): "
         f"{st['code_bytes']} B, {st['instructions']} instructions, {st['vgpr_count']} VGPRs, "
         f"{st['sgpr_count']} SGPRs, spills {st['vgpr_spill']}/{st['sgpr_spill']}, LDS {st['lds_bytes']} B"
     )

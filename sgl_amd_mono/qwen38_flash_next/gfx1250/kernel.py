@@ -40,7 +40,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from . import layout as LY
 from .base import make_ctx
 from .config import MonoBuild
-from .stages.gdn_core import core_ctas, stage_core
+from .stages.gdn_core import stage_core, units_per_cta
 from .stages.mix import MixPlace, down_tiles, mix_ahead, stage_mix
 from .stages.moe_down import stage_down
 from .stages.moe_gu import stage_gate_up
@@ -90,15 +90,16 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     ``over``: ((field, value), ..), or ((kind, field, value), ..) for the layers of one
     kind: a measurement's changes to it.
 
-    out_proj sits past the core's CTAs where a die has room for both. The MoE mixer's down
-    tasks sit on the CTAs of die 0 that out_proj leaves idle, with as many row tiles each
-    as that takes: their weights are there when the streams arrive (the default placement
-    if they do not fit). The attention mixer keeps the default. The QSA prep's
-    index tasks and q / k / v tasks sit on the top slots of the dies, which take no
-    index-scoring item (``qsa_index.IndexPlace``), below its select tasks."""
+    The GDN core's units alternate between the dies as in_proj's "hv" places their inputs, and
+    out_proj takes the top slots of the dies, past the core's CTAs where a die has room for
+    both. The MoE mixer's down tasks sit on the CTAs of die 0 that out_proj leaves idle, with
+    as many row tiles each as that takes: their weights are there when the streams arrive
+    (the default placement if they do not fit). The attention mixer keeps the default. The
+    QSA prep's index tasks and q / k / v tasks sit on the top slots of the dies, which take
+    no index-scoring item (``qsa_index.IndexPlace``), below its select tasks."""
     out_die = LY.OUT_RG // LY.DIES  # out_proj tiles a die
     idle = LY.DIE_CTAS - out_die
-    out = min(core_ctas(R) // LY.DIES, idle) if kind == "gdn" else 0
+    out = idle if kind == "gdn" else 0
     tiles = down_tiles(S, idle)
     past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
     place = LaunchPlace(
@@ -106,7 +107,7 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
         mix_m=MixPlace(past, out, tiles) if tiles else MixPlace(0),
         in_proj="hv",
         core=0,
-        core_mode="bid",
+        core_mode="spread" if units_per_cta(R) == 1 else "bid",
         out=out,
         router=0,
         prep=PrepPlace(idx_base=224, qkv_base=104) if S <= 4 else PREP_PLACE,

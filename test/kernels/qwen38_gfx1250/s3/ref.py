@@ -208,13 +208,12 @@ def norm_ref(o, z, w, eps=NORM_EPS, wide=False):
 
 
 # ---------------------------------------------------------------- the stage
-def core_ref(ip, conv_state, conv_w, a_log, dt_bias, norm_w, ssm, R, L=4, parts=1):
-    """The GDN core stage of R requests x L tokens (``parts``: CTAs a unit is split over; it only
-    sets which rows a partial of ``og_amax`` / ``ssq`` covers).
+def core_ref(ip, conv_state, conv_w, a_log, dt_bias, norm_w, ssm, R, L=4):
+    """The GDN core stage of R requests x L tokens.
 
     ip bf16 [S, 16480] (row t = request t // L, token t % L: q | k | v | z | b | a);
     conv_state bf16 [R, 10240, 3] and ssm bf16 [R, 48, 128, 128]: each request's committed states
-    -> dict: ``og`` bf16 [S, 6144], ``og_amax`` / ``ssq`` fp32 [S, 192] (``partials``), ``o`` bf16
+    -> dict: ``og`` bf16 [S, 6144], ``og_amax`` fp32 [S, 192] (``partials``), ``o`` bf16
     [S, 48, 128], ``snap`` bf16 [R, L, 48, 128, 128], ``win`` bf16 [R, 10240, L + 2], ``y`` bf16 [S, 10240]."""
     S = R * L
     assert ip.shape == (S, IP_ROWS) and ip.dtype == BF16
@@ -229,11 +228,9 @@ def core_ref(ip, conv_state, conv_w, a_log, dt_bias, norm_w, ssm, R, L=4, parts=
     o, snap = gdr_ref(q, k, v, a, b, a_log, dt_bias, ssm)
     o = o.reshape(S, HV, DV)
     og = norm_ref(o, z, norm_w, wide=norm_wide(S))
-    amax, ssq = partials(o, og, parts)
     return {
         "og": og.reshape(S, VAL_DIM),
-        "og_amax": amax,
-        "ssq": ssq,
+        "og_amax": partials(og),
         "o": o,
         "snap": snap,
         "win": win,
@@ -241,36 +238,7 @@ def core_ref(ip, conv_state, conv_w, a_log, dt_bias, norm_w, ssm, R, L=4, parts=
     }
 
 
-def partials(o, og, parts=1):
-    """o, og bf16 [S, HV, 128] -> (og_amax, ssq) fp32 [S, HV * 4]: per (row, head) four partials of
-    max |og| and of sum o^2 (4 rows a lane as ``sumsq128``; the norm lane g holds rows 4 g ..).
-
-    parts 1: slot s = the 32 rows 32 s .. (ssq: its 8 lanes by xor 4, 2, 1).
-    parts 2: og_amax as parts 1; ssq slot 2 h = the 64 rows of half h as the norm's tree sums them
-    (its 16 lanes by xor 8, 4, 2, 1), slot 2 h + 1 = 0.
-    parts 4: slot 2 h + c = the norm lanes 16 h + 2 m + c (m < 8): rows 64 h + 8 m + 4 c + e (ssq:
-    the 8 lanes by xor 4, 2, 1 on m, as the norm's tree sums the lanes of one parity).
-    The norm's sum is (slot 0 + slot 1) + (slot 2 + slot 3) for parts 2 and 4, bit for bit."""
-    S = o.shape[0]
-    e = o.to(F32).reshape(S, HV, 32, 4)
-    t = fma(e[..., 0], e[..., 0], e[..., 2] * e[..., 2]) + fma(
-        e[..., 1], e[..., 1], e[..., 3] * e[..., 3]
-    )
-    a = og.to(F32).abs().reshape(S, HV, 32, 4).amax(dim=-1)  # per norm lane
-
-    def tree(p, halves):
-        for half in halves:
-            p = p[..., half:] + p[..., :half]
-        return p[..., 0]
-
-    if parts == 4:
-        t4 = t.reshape(S, HV, 2, 8, 2).permute(0, 1, 2, 4, 3)  # [h][c][m]
-        a4 = a.reshape(S, HV, 2, 8, 2).permute(0, 1, 2, 4, 3)
-        return a4.amax(dim=-1).reshape(S, -1), tree(t4, (4, 2, 1)).reshape(S, -1)
-    amax = a.reshape(S, HV, SPLIT, 8).amax(dim=-1).reshape(S, -1)
-    if parts == 2:
-        ssq = torch.zeros(S, HV, 2, 2, dtype=F32, device=o.device)
-        ssq[..., 0] = tree(t.reshape(S, HV, 2, 16), (8, 4, 2, 1))
-        return amax, ssq.reshape(S, -1)
-    assert parts == 1, parts
-    return amax, tree(t.reshape(S, HV, SPLIT, 8), (4, 2, 1)).reshape(S, -1)
+def partials(og):
+    """og bf16 [S, HV, 128] -> og_amax fp32 [S, HV * 4]: max |og| over the rows 32 s .. 32 s + 31
+    of a head."""
+    return og.to(F32).abs().reshape(og.shape[0], HV * SPLIT, -1).amax(dim=-1)

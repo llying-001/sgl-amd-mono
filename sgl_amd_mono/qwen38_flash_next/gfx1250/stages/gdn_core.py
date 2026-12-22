@@ -26,40 +26,33 @@ batch-dependent program shape, ``norm_wide``).
 ``test/kernels/qwen38_gfx1250/s3/ref.py`` is the same arithmetic in torch.
 
 Task map. A unit is (request r, value head hv): ``48 R`` units. A CTA runs a **job**: a unit
-(R = 3 .. 5), two units (``UPC = 2``, R = 6 .. 10), or one of the NP **parts** of a unit
-(``parts_per_unit``: NP = 2 for R <= 2): job ``= task * UPC + slot`` on the ``16 / UPC``
-waves ``slot * 16 / UPC ..`` of CTA ``task`` (``c.placed``), job ``= unit * NP + part``.
-A part holds ``128 / NP`` V rows of the head's state: the rows of the norm lanes (4 rows each, 32
-a head) that SGLang's sum-of-squares tree combines before it meets another part's: NP = 2 the two
-halves of 64 rows (NP = 4, the ``PARTS`` option: the norm lanes of one parity of a half;
-``_Unit.gl``). The recurrence
-is independent per V row, so a part needs nothing from the others until the gated norm: there
-each part publishes its partial of sum o^2 (``ssq`` mailbox) and polls the other parts', and
-adds them in the tree's order (the one hand-off between CTAs inside the stage, parts only).
+(R <= 5) or two (``UPC = 2``, R = 6 .. 10). Units need nothing from each other: the stage has no
+hand-off between CTAs.
 
 A job's waves (``unit_roles``):
 
 =========  =======  =================================================================================
 UPC = 1    UPC = 2  role
 =========  =======  =================================================================================
-0-3        0-3      row waves: lane (i = lane % 16, p = lane / 16) holds the K block ``8 i ..`` of
-                    NVL = 16 / NP V rows (``_Unit.row_map``) as 4 NVL register pairs (``v_pk_*``
+0-7        0-3      row waves: lane (i = lane % 16, p = lane / 16) holds the K block ``8 i ..`` of
+                    NVL = 8 (16) V rows (``_Unit.row_map``) as 4 NVL register pairs (``v_pk_*``
                     ops). k, q of a token are then lane-local (8 values), and a row's dot is 6
                     ops in the lane and 4 DPP adds.
-4, 5       4        q of the unit's key head (``hv // 3``): lane = 4 channels; conv, l2norm -> LDS
-                    (UPC = 1: tokens 0-1 and 2-3 on two waves).
-6, 7       5        k, likewise.
-8 ..       6        v: conv -> LDS. NP = 1: lane = 4 channels, a wave a token (UPC = 2: one wave).
-                    NP > 1: NP tokens a wave, lane = (token, norm lane) of the part (4 / NP waves).
-.. 15      7        gates (b / a -> decay, beta -> LDS), z and sigmoid(z); after the recurrence
-                    the gated norm and the outputs: waves and lanes as v's.
+8-11       4, 5     q and k of the unit's key head (``hv // 3``): lane = 4 channels; conv, l2norm
+                    -> LDS (UPC = 1: tokens 0-1 and 2-3 on two waves each).
+12, 13     6        v: conv -> LDS; lane = 4 channels (UPC = 1: tokens 0-1 and 2-3).
+14, 15     7        gates (b / a -> decay, beta -> LDS), z and sigmoid(z); after the recurrence
+                    the gated norm and the outputs: lane = 4 V rows (UPC = 1: tokens 0-1 and 2-3).
 =========  =======  =================================================================================
 
-The four waves ``w % 4`` of a CTA share a SIMD: each row wave has a SIMD to itself during the
-recurrence (the helpers wait at the barrier then), and the convs are spread over the four SIMDs. The sequential part is one row wave's stream: per token and row ``S *= e``
+The four waves ``w % 4`` of a CTA share a SIMD: the row waves are spread evenly over the four, and so
+are the convs. The sequential part is one row wave's stream: per token and row ``S *= e``
 (4 ``v_pk_mul``), ``S k`` (6 + 4 ops), ``u``, ``S += k u`` (4 ``v_pk_fma``), ``S q``,
-4 ``v_cvt_pk_bf16`` and the snapshot's 16 bytes a lane: 646 instructions a token for 16 rows,
-163 for 4. The state loads are issued, and the state is unpacked, before the inputs arrive.
+4 ``v_cvt_pk_bf16`` and the snapshot's 16 bytes a lane. A wave's instructions are what it waits for
+(two row waves on a SIMD take no longer than one), hence as few rows a wave as there are waves for.
+The state loads are issued, and the state is unpacked, before the inputs arrive. The helper
+waves' code comes first, and q and k share theirs: a stage's code prefetch covers its first part
+(``kernel.CODE_AHEAD``), and the row waves reach the recurrence last.
 
 The snapshot stores go out directly, 16 bytes a lane a row. (Writing them to LDS first and
 storing them after the outputs was measured: equal or slower in every layout.) Two LDS-only
@@ -72,9 +65,7 @@ of SGLang's verify scratch (request r owns row r; strides in the build key).
 
 Outputs: ``og`` bf16 pairs [S][6144]; ``og_amax[t * 192 + hv * 4 + s]``, s < 4: max |og| over the
 head's rows ``32 s .. 32 s + 31`` (fp32; the out projection's FP8 activation scale is the row's
-maximum); ``ssq`` (same index): partials of sum o^2 (NP > 1: the parts' hand-off; which rows a
-slot covers depends on NP, see ``s3/ref.py: partials``); the snapshots ``intermediate_ssm[r][j]``
-and the conv windows.
+maximum); the snapshots ``intermediate_ssm[r][j]`` and the conv windows.
 """
 
 import flydsl.compiler as flyc
@@ -118,9 +109,7 @@ from ..config import (
 assert (GDN_DK, GDN_DV, GDN_HV % GDN_HK) == (128, 128, 0)
 GQA = GDN_HV // GDN_HK  # value heads a key head
 CONV_K = 4
-SPLIT = (
-    4  # row waves (32-row splits) a unit: the og_amax / ssq partials of a (row, head)
-)
+SPLIT = 4  # 32-row splits of a unit: the og_amax partials of a (row, head)
 CORE_TASKS = GDN_HV * SPLIT  # partial index: t * CORE_TASKS + hv * SPLIT + split
 IP_PAIRS = LY.IP_ROWS // 2  # pairs a row of the ip mailbox
 OG_PAIRS = GDN_VAL_DIM // 2
@@ -134,11 +123,11 @@ SNAP_HOLD = 6
 _NO_SNAPSHOTS = False  # measurements only: the recurrence without its snapshot stores
 OOB = 0x7FFFFFF0  # byte offset of a masked-off lane's store: past every sized buffer
 
-# LDS words of a job (a CTA's unit part; from the stage's work area, ``c.M.W0``); L <= 4 tokens,
-# NVL = 16 / NP rows a row-wave lane, local row rho = 2 NVL w + 2 v + p (row wave w, lane half p):
+# LDS words of a job's unit (from the stage's work area, ``c.M.W0``); L <= 4 tokens, NVL rows a
+# row-wave lane, V row 2 NVL w + 2 v + p (row wave w, lane half p):
 #   KQ [L][k 128 | q 128]  l2-normed fp32
-#   V  [L][8 NVL]          conv outputs (bf16 values as fp32), local row rho at (2 w + p) NVL + v
-#   O  [L][4 NVL]          o as bf16 pair words: word (2 w + p) NVL / 2 + n = the lane's rows v = 2 n, + 1
+#   V  [L][128]            conv outputs (bf16 values as fp32), that row at (2 w + p) NVL + v
+#   O  [L][64]             o as bf16 pair words: word (2 w + p) NVL / 2 + n = the lane's rows v = 2 n, + 1
 #   GB [L][2]              decay, beta
 LDS_KQ = 0
 LDS_V = LDS_KQ + 4 * 256
@@ -171,11 +160,6 @@ L2_EPS = _c(0x358637BD)  # 1e-6
 SCALE = _c(0x3DB504F3)  # 128 ** -0.5
 
 
-# Force parts_per_unit (tests, measurements). 4 parts (R = 1) are the norm lanes of one parity of
-# a half: bitwise too, but an ``og_amax`` slot then covers those rows, not rows 32 s .. 32 s + 31.
-PARTS = None
-
-
 def units_per_cta(R: int) -> int:
     """Units (request, value head) a CTA carries: 1 for R <= 5, 2 up to R = 10."""
     upc = -(-GDN_HV * R // BLOCKS)
@@ -183,18 +167,14 @@ def units_per_cta(R: int) -> int:
     return upc
 
 
-def parts_per_unit(R: int) -> int:
-    """CTAs a unit is split over (each a part of its 128 V rows): 2 for R <= 2 (the two halves of
-    64 rows), else 1."""
-    if PARTS is not None:
-        assert PARTS in (1, 2, 4) and GDN_HV * R * PARTS <= BLOCKS, (R, PARTS)
-        return PARTS
-    return 2 if GDN_HV * R * 2 <= BLOCKS else 1
+def row_waves(R: int) -> int:
+    """Row waves of a unit."""
+    return 8 if units_per_cta(R) == 1 else 4
 
 
 def core_ctas(R: int) -> int:
     """CTAs the stage occupies (tasks ``0 .. core_ctas - 1`` of its placement)."""
-    return -(-GDN_HV * R * parts_per_unit(R) // units_per_cta(R))
+    return -(-GDN_HV * R // units_per_cta(R))
 
 
 def lds_words(R: int) -> int:
@@ -393,16 +373,13 @@ def _stamp(c, point, who):
 class _Unit(Opaque):
     """A unit's coordinates (traced, wave-uniform) and addresses."""
 
-    def __init__(self, c, layer, unit, part, slot, NP):
+    def __init__(self, c, layer, unit, slot):
         self.c, self.layer = c, layer
         self.r = unit // GDN_HV
         self.hv = unit - self.r * GDN_HV
         self.kh = self.hv // GQA
-        # the part's rows: NL norm lanes (4 rows each), NVL rows a row-wave lane
-        self.NP, self.part = NP, part
-        self.NL, self.NVL = 32 // NP, 16 // NP
-        self.half = part >> 1 if NP == 4 else part  # which 64 rows (NP > 1)
-        self.odd = part & 1 if NP == 4 else 0  # NP = 4: the norm lanes of this parity
+        self.NVL = GDN_DV // (2 * row_waves(c.R))  # rows a row-wave lane
+        self.PER = self.NVL // 2  # norm lanes (4 rows each) a row wave
         self.lds = c.xs + (c.M.W0 + slot * LDS_UNIT)
         self.ldsi = c.xi + (c.M.W0 + slot * LDS_UNIT)
         self.ms = uniform(
@@ -426,26 +403,10 @@ class _Unit(Opaque):
         """Verify row of the request's token j."""
         return self.r * self.c.L + j
 
-    def gl(self, ln):
-        """The norm lane (rows 4 gl .. 4 gl + 3 of the head) of the part's local norm lane ``ln``.
-        A part holds norm lanes that SGLang's sum tree combines before it meets another part's:
-        NP = 2 the 16 lanes of a half, NP = 4 the 8 lanes of one parity of a half."""
-        if self.NP == 1:
-            return ln
-        if self.NP == 2:
-            return 16 * self.half + ln
-        return 16 * self.half + 2 * ln + self.odd
-
     def row_map(self, w, p):
-        """(first row, [row offset of v]) of the lane half ``p`` of row wave ``w``: its NVL rows are
-        the local rows 2 NVL w + 2 v + p (local row 4 ln + e = row 4 gl(ln) + e)."""
+        """(first row, [row offset of v]) of the lane half ``p`` of row wave ``w``."""
         NVL = self.NVL
-        if self.NP == 4:
-            return 64 * self.half + 4 * self.odd + 16 * w + p, [
-                4 * v - 2 * (v & 1) for v in range(NVL)
-            ]
-        base = 64 * self.half if self.NP == 2 else 0
-        return base + 2 * NVL * w + p, [2 * v for v in range(NVL)]
+        return 2 * NVL * w + p, [2 * v for v in range(NVL)]
 
     def ptr_now(self, slot):
         """Pointer ``slot`` of the layer, loaded here: a scalar load LLVM otherwise issues where
@@ -478,8 +439,7 @@ class _Unit(Opaque):
 
     def owns_key_head(self):
         """Whether this job stores the q / k conv windows of its key head (one job a head)."""
-        own = (self.hv % GQA) == 0
-        return own if self.NP == 1 else own & (self.part == 0)
+        return (self.hv % GQA) == 0
 
     def conv_state(self):
         return rsrc(
@@ -487,12 +447,11 @@ class _Unit(Opaque):
             + fx.Int64(self.ms) * LY.CONV_SLOT_BYTES
         )
 
-    def store_windows(self, addr, ch, spair, sf, xbits, xf, live=None, lanes=None):
+    def store_windows(self, addr, ch, spair, sf, xbits, xf, live=None):
         """Store the conv windows of the L tokens of the 4 channels ``ch .. ch + 3`` into the
         scratch at ``addr`` (``P_ICONV``). Per channel e: ``spair[e]`` the i32 word (s1, s2) of the
         committed window and ``sf[e]`` its two fp32 values; ``xbits[e]`` / ``xf[e]``: the L inputs'
-        bf16 bits (i32, zero-extended) and fp32 values. ``live`` (wave-uniform) / ``lanes`` (per
-        lane): store or not."""
+        bf16 bits (i32, zero-extended) and fp32 values. ``live`` (wave-uniform): store or not."""
         c, L = self.c, self.c.L
         nbytes = c.R * self.ic.row * 2  # the batch's rows of the scratch
         assert nbytes < OOB, nbytes
@@ -502,9 +461,6 @@ class _Unit(Opaque):
             else c.rsrc_if(addr, live, nbytes)
         )
 
-        def at(i):
-            return i if lanes is None else lanes.select(i, fx.Int32(OOB // 2))
-
         if self.dedup:
             # 4 channels x [s1 s2 | x0 x1 | x2 x3]: 12 contiguous words, three 16-byte stores
             words = []
@@ -513,8 +469,6 @@ class _Unit(Opaque):
                     xbits[e][2 * i] | (xbits[e][2 * i + 1] << 16) for i in range(L // 2)
                 ]
             idx = fresh((self.r * self.ic.row + ch * self.ic.channel) // 2) & 0x3FFFFFF
-            if lanes is not None:
-                idx = lanes.select(idx, fx.Int32(OOB // 4))
             for q in range(3):
                 bo.buffer_store(_vec(words[4 * q : 4 * q + 4]), r_ic, idx + 4 * q)
             return
@@ -529,7 +483,7 @@ class _Unit(Opaque):
                     bo.buffer_store(
                         _f(hist[j + k]).to(fx.BFloat16),
                         r_ic,
-                        at(base + k * self.ic.window),
+                        base + k * self.ic.window,
                     )
 
 
@@ -597,7 +551,7 @@ def _row_wave(c, u, w):
         for v in range(NVL):
             if v % 4 == 0:
                 x = fx.Vector(
-                    fx.ptr_load(vrow + (LDS_V + j * 8 * NVL + v), result_type=v4f)
+                    fx.ptr_load(vrow + (LDS_V + j * GDN_DV + v), result_type=v4f)
                 )
                 vj = [x[e] for e in range(4)]
             S[v] = [s * decay for s in S[v]]
@@ -621,7 +575,7 @@ def _row_wave(c, u, w):
                     _pin_i32(held.pop(0))
         # o of the lane's NVL rows as bf16 pair words (every lane of the row half stores the same)
         for n in range(0, NVL // 2, 4):
-            fx.ptr_store(_vec(ow[n : n + 4]), orow + (LDS_O + j * 4 * NVL + n))
+            fx.ptr_store(_vec(ow[n : n + 4]), orow + (LDS_O + j * (GDN_DV // 2) + n))
         _stamp(c, TL_TOKEN + j, first)
     for words in held:
         _pin_i32(words)
@@ -632,16 +586,18 @@ def _row_wave(c, u, w):
 def _conv_wave(c, u, kind, tokens, last):
     """The conv of q, k (of the unit's key head) or v (of its value head) for the request's
     ``tokens`` (consecutive): lane = channels 4 lane .. + 3. q / k: l2norm -> LDS KQ; v -> LDS V.
-    The wave of the last token stores the channels' windows (q / k: the key head's first unit)."""
-    L, lane, NVL = c.L, c.lane, u.NVL
+    The wave of the last token stores the channels' windows (q / k: the key head's first unit).
+    ``kind``: "v", or the wave-uniform "this is k" of a wave that takes q or k."""
+    L, lane, NVL, isv = c.L, c.lane, u.NVL, isinstance(kind, str)
     tokens = list(tokens)
     j0, n = tokens[0], len(tokens)
     assert tokens == list(range(j0, j0 + n)), tokens
-    if kind == "v":
-        assert u.NP == 1, u.NP  # a part's v: _vpar_wave
+    if isv:
+        assert kind == "v", kind
         ch = 2 * GDN_KEY_DIM + u.hv * GDN_DV + 4 * lane
     else:
-        ch = (kind == "k") * GDN_KEY_DIM + u.kh * GDN_DK + 4 * lane
+        k_at, q_at = fx.Int32(GDN_KEY_DIM), fx.Int32(0)
+        ch = kind.select(k_at, q_at) + u.kh * GDN_DK + 4 * lane
     p_win = u.ptr_now(LY.P_ICONV) if last else None
     wt, st, spair = u.conv_params(ch)
     # the tokens' inputs, and the up to 3 inputs before them that their windows reach back to
@@ -649,7 +605,7 @@ def _conv_wave(c, u, kind, tokens, last):
     xw = dict(
         zip(need, c.poll([(u.ip, u.row(j) * IP_PAIRS + ch // 2, 2) for j in need]))
     )
-    if kind == "v" and last:
+    if isv and last:
         _stamp(c, TL_POLLED, None if u.first is None else u.first & (lane == 0))
     y, xf, xbits = [], [], []
     for e in range(4):
@@ -666,24 +622,23 @@ def _conv_wave(c, u, kind, tokens, last):
         xbits.append(b)
     for i, j in enumerate(tokens):
         e4 = [y[e][i] for e in range(4)]
-        if kind == "v":
+        if isv:
             # rows 4 lane + e -> row-wave lane order: (e0, e2) and (e1, e3) are neighbours there
-            at = u.lds + (LDS_V + j * 8 * NVL + (lane >> 3) * 2 * NVL + 2 * (lane & 7))
+            at = (lane // u.PER) * 2 * NVL + 2 * (lane % u.PER)
+            at = u.lds + (LDS_V + j * GDN_DV + at)
             fx.ptr_store(fx.Vector.from_elements([e4[0], e4[2]], fx.Float32), at)
             fx.ptr_store(fx.Vector.from_elements([e4[1], e4[3]], fx.Float32), at + NVL)
             continue
         rn = _f(1.0) / _sqrt(_wave_sum(_sumsq4(e4)) + L2_EPS)
-        out = [(x * rn) * SCALE for x in e4] if kind == "q" else [x * rn for x in e4]
+        scale = kind.select(_f(1.0), _f(SCALE))  # (times 1.0 is exact)
         fx.ptr_store(
-            fx.Vector.from_elements(out, fx.Float32),
-            u.lds + (LDS_KQ + j * 256 + (128 if kind == "q" else 0) + 4 * lane),
+            fx.Vector.from_elements([(x * rn) * scale for x in e4], fx.Float32),
+            u.lds
+            + (LDS_KQ + j * 256 + kind.select(fx.Int32(0), fx.Int32(128)) + 4 * lane),
         )
-    if last and kind != "q":
-        _stamp(
-            c,
-            TL_CONV if kind == "v" else TL_KQ,
-            None if u.first is None else u.first & (lane == 0),
-        )
+    if last and u.first is not None:
+        who = u.first & (lane == 0)
+        _stamp(c, TL_CONV if isv else TL_KQ, who if isv else who & kind)
     if last:
         # after everything the row waves wait for: no register of these stores is redefined
         assert need[0] == 0 and j0 + n == L, (tokens, L)
@@ -694,89 +649,24 @@ def _conv_wave(c, u, kind, tokens, last):
             [st[3 * e + 1 : 3 * e + 3] for e in range(4)],
             [[xbits[e][j] for j in range(L)] for e in range(4)],
             [[xf[e][j] for j in range(L)] for e in range(4)],
-            live=None if kind == "v" else u.owns_key_head(),
-        )
-    _arrive(c, u)
-    _idle(c)
-
-
-def _vpar_wave(c, u, k):
-    """A part's conv of v (NP > 1), NP tokens a wave: lane (jj, ln) = token k NP + jj of the part's
-    norm lane ln (channels = rows 4 gl(ln) .. + 3). The lanes of the last token store the windows."""
-    L, lane, NP, NL, NVL = c.L, c.lane, u.NP, u.NL, u.NVL
-    assert NP > 1 and L == 4, (NP, L)
-    ln = lane % NL
-    j = k * NP + lane // NL  # the lane's token
-    ch = 2 * GDN_KEY_DIM + u.hv * GDN_DV + 4 * u.gl(ln)
-    last = (k + 1) * NP == L  # this wave holds the last token's lanes
-    mark = None if u.first is None or not last else u.first & (lane == 0)
-    p_win = u.ptr_now(LY.P_ICONV) if last else None
-    wt, st, spair = u.conv_params(ch)
-    # X[j - d], d = 0 .. 3: inputs of the step's tokens (polled) or, before its first, the
-    # committed window X[-3 .. -1] = s0, s1, s2
-    specs = [(u.ip, u.row(j) * IP_PAIRS + ch // 2, 2)]
-    for dd in range(1, CONV_K):
-        specs.append((u.ip, u.row(j - dd) * IP_PAIRS + ch // 2, 2, j >= dd))
-    got = c.poll(specs)
-    _stamp(c, TL_POLLED, mark)
-    e4, xf, xbits = [], [], []
-    for e in range(4):
-        f, b = [], []
-        for dd in range(CONV_K):
-            word = got[dd][e // 2]
-            lo, hi = bf2_f32(word)
-            f.append(hi if e % 2 else lo)
-            b.append((word >> 16) & 0xFFFF if e % 2 else word & 0xFFFF)
-        s = st[3 * e : 3 * e + 3]
-        x1 = (j >= 1).select(f[1], s[2])
-        x2 = (j >= 2).select(f[2], (j == 1).select(s[2], s[1]))
-        x3 = (j >= 3).select(f[3], (j == 2).select(s[2], (j == 1).select(s[1], s[0])))
-        e4.append(_conv([x3, x2, x1], [f[0]], wt[e])[0])
-        xf.append(f)
-        xbits.append(b)
-    # rows 4 ln + e -> row-wave lane order, as _conv_wave
-    per = 8 // NP  # norm lanes a row wave
-    at = u.lds + (LDS_V + j * 8 * NVL + (ln // per) * 2 * NVL + 2 * (ln % per))
-    fx.ptr_store(fx.Vector.from_elements([e4[0], e4[2]], fx.Float32), at)
-    fx.ptr_store(fx.Vector.from_elements([e4[1], e4[3]], fx.Float32), at + NVL)
-    _stamp(c, TL_CONV, mark)
-    if last:
-        # the last token's lanes polled all L inputs: token t is X[L - 1 - (L - 1 - t)]
-        u.store_windows(
-            p_win,
-            ch,
-            spair,
-            [st[3 * e + 1 : 3 * e + 3] for e in range(4)],
-            [[xbits[e][L - 1 - t] for t in range(L)] for e in range(4)],
-            [[xf[e][L - 1 - t] for t in range(L)] for e in range(4)],
-            lanes=j == L - 1,
+            live=None if isv else u.owns_key_head(),
         )
     _arrive(c, u)
     _idle(c)
 
 
 def _out_wave(c, u, tokens, last):
-    """The gates, z and, after the recurrence, the gated RMS norm and the outputs of ``tokens``:
-    a list of the request's tokens done one after the other (lane = norm lane: V rows 4 lane ..),
-    or, for a part (NP > 1), the number k of a wave that does NP tokens side by side: lane
-    (jj, ln) = token k NP + jj of the part's norm lane ln.
-
-    A part has the sum of o^2 of its own norm lanes only: it publishes that partial (``ssq``) and
-    polls the other parts' (the one hand-off between CTAs in the stage). The partials meet in the
-    order of SGLang's tree: a part's lanes are those the tree sums before it adds another part's."""
-    lane, layer, hv, NP, NL, NVL = c.lane, u.layer, u.hv, u.NP, u.NL, u.NVL
-    mark = None if u.first is None or not last else u.first & (lane == 0)
-    if NP == 1:
-        toks, ln = list(tokens), lane
-        jg = toks[0] + lane % len(toks) if len(toks) > 1 else toks[0]  # the lane's gate
-    else:
-        toks, ln = [tokens * NP + lane // NL], lane % NL
-        jg = toks[0]
-    gl = u.gl(ln)
+    """The gates, z and, after the recurrence, the gated RMS norm and the outputs of the
+    request's ``tokens`` (ints or wave-uniform), one after the other: lane = norm lane, V rows 4
+    lane .. ``last``: whether they include the last token (a stamping build's marks)."""
+    lane, layer, hv, NVL = c.lane, u.layer, u.hv, u.NVL
+    mark = None if u.first is None else u.first & (lane == 0) & last
+    toks = list(tokens)
+    jg = toks[0] + lane % len(toks) if len(toks) > 1 else toks[0]  # the lane's gate
     gbase = u.row(jg) * IP_PAIRS
-    zc = GDN_CONV_DIM + hv * GDN_DV + 4 * gl
+    zc = GDN_CONV_DIM + hv * GDN_DV + 4 * lane
     # the weights first: their loads are in flight while the inputs are waited for
-    nw, _ = _ld_bf(rsrc(u.ptr_now(LY.P_NORM_W)), 4 * gl, 4)
+    nw, _ = _ld_bf(rsrc(u.ptr_now(LY.P_NORM_W)), 4 * lane, 4)
     a_log = _f(
         bo.buffer_load(rsrc(u.ptr_now(LY.P_NEG_A)), hv, vec_width=1, dtype=T.f32)
     )
@@ -785,12 +675,12 @@ def _out_wave(c, u, tokens, last):
             bo.buffer_load(rsrc(u.ptr_now(LY.P_DT_BIAS)), hv, vec_width=1, dtype=T.bf16)
         )
     )
-    og, ssq, amax = c.mb(layer, "og"), c.mb(layer, "ssq"), c.mb(layer, "og_amax")
+    og, amax = c.mb(layer, "og"), c.mb(layer, "og_amax")
     S = c.S
     quarter = lane >> 3  # of the wave: a store instruction's lanes
-    lead = (ln & 7) == 0  # the lane that stores the partials of its 8 norm lanes
-    # partial slot of the lane's norm lanes: the 32-row split gl / 8, or the part (NP = 4)
-    slot = u.part if NP == 4 else gl >> 3
+    lead = (
+        lane & 7
+    ) == 0  # the lane that stores the maximum of its 8 norm lanes (32 rows)
     got = c.poll(
         [(u.ip, u.row(j) * IP_PAIRS + zc // 2, 2) for j in toks]
         + [
@@ -820,42 +710,17 @@ def _out_wave(c, u, tokens, last):
     c.barrier()
     c.barrier()
     # ---- og = bf16(((o rstd) w) sigmoid(z)), rstd = rsq(sum o^2 / 128 + eps), and the partials
-    per = 8 // NP  # norm lanes a row wave
-    oat = u.ldsi + ((ln // per) * 2 * (NVL // 2) + ln % per)
+    oat = u.ldsi + ((lane // u.PER) * NVL + lane % u.PER)
     stores = []
     for n, j in enumerate(toks):
         t = u.row(j)
-        part = t * CORE_TASKS + hv * SPLIT  # the (row, head)'s 4 partial slots
-        # rows 4 ln + e: (e0, e2) and (e1, e3) are the two halves of one word each
-        w0 = fx.ptr_load(oat + (LDS_O + j * 4 * NVL))
-        w1 = fx.ptr_load(oat + (LDS_O + j * 4 * NVL + NVL // 2))
+        part = t * CORE_TASKS + hv * SPLIT  # the (row, head)'s 4 maxima
+        # rows 4 lane + e: (e0, e2) and (e1, e3) are the two halves of one word each
+        w0 = fx.ptr_load(oat + (LDS_O + j * (GDN_DV // 2)))
+        w1 = fx.ptr_load(oat + (LDS_O + j * (GDN_DV // 2) + NVL // 2))
         (x0, x2), (x1, x3) = bf2_f32(w0), bf2_f32(w1)
         x = [x0, x1, x2, x3]
-        sq = _sumsq4(x)
-        if NP == 1:
-            tot = _norm_sum(c, x, sq)
-            for k in (4, 2, 1):
-                sq = _xor_add(sq, k)  # the split's partial (nothing reads it)
-        else:
-            # the part's partial: its NL norm lanes in the tree's order, then the other parts'
-            for k in (8, 4, 2, 1)[-(NL.bit_length() - 1) :]:
-                sq = _xor_add(sq, k)
-            mine = u.part * (SPLIT // NP)
-            _mstore(
-                ssq,
-                S * CORE_TASKS * 8,
-                (part + mine) * 2,
-                [sq.bitcast(fx.Int32), c.tag],
-                ln == 0,
-            )
-            oth = c.poll(
-                [(ssq, part + (u.part ^ m) * (SPLIT // NP), 1) for m in range(1, NP)]
-            )
-            oth = [fx.Int32(o[0]).bitcast(fx.Float32) for o in oth]
-            # same half first (NP = 4: the other parity), then the other half
-            tot = sq + oth[0]
-            if NP == 4:
-                tot = tot + (oth[1] + oth[2])
+        tot = _norm_sum(c, x)
         rstd = hw_rsq(fmath.fma(tot, _f(1.0 / GDN_DV), _f(EPS)))
         y = [((x[e] * rstd) * nw[e]) * sig[n][e] for e in range(4)]
         words = [_bf_word(y[0], y[1]), _bf_word(y[2], y[3])]
@@ -863,11 +728,11 @@ def _out_wave(c, u, tokens, last):
         m = fx.max(fx.max(ay[0], ay[1]), fx.max(ay[2], ay[3]))
         for k in (4, 2, 1):
             m = _xor_max(m, k)
-        pair = t * OG_PAIRS + (hv * GDN_DV + 4 * gl) // 2
-        stores.append((pair, part + slot, words, m, sq))
+        pair = t * OG_PAIRS + (hv * GDN_DV + 4 * lane) // 2
+        stores.append((pair, part + quarter, words, m))
     _stamp(c, TL_OCOMP, mark)
     # the stores last, every operand in its own register: none waits for an earlier one
-    for pair, part, words, m, sq in stores:
+    for pair, part, words, m in stores:
         # 2 pairs a lane, a quarter of the wave an instruction (8 lanes x 16 B)
         for qt in range(4):
             _mstore(
@@ -877,15 +742,8 @@ def _out_wave(c, u, tokens, last):
                 [words[0], c.tag, words[1], c.tag],
                 quarter == qt,
             )
-    for pair, part, words, m, sq in stores:
+    for pair, part, words, m in stores:
         _mstore(amax, S * CORE_TASKS * 8, part * 2, [m.bitcast(fx.Int32), c.tag], lead)
-        if NP == 1:
-            _mstore(
-                ssq, S * CORE_TASKS * 8, part * 2, [sq.bitcast(fx.Int32), c.tag], lead
-            )
-        elif NP == 2:
-            # the part's second slot: its whole partial is in the first
-            _mstore(ssq, S * CORE_TASKS * 8, part * 2, [fx.Int32(0), c.tag], ln == 8)
     _stamp(c, TL_OUT, mark)
 
 
@@ -895,11 +753,11 @@ def norm_wide(S: int) -> bool:
     return GDN_HV * S > 2 * BLOCKS
 
 
-def _norm_sum(c, x, sq):
+def _norm_sum(c, x):
     """sum o^2 over the head's 128 rows, in the tree SGLang's norm kernel uses at this batch.
-    x = the lane's 4 rows, sq = ``_sumsq4(x)``."""
+    x = the lane's 4 rows."""
     if not norm_wide(c.S):
-        return _wave_sum(sq)  # 4 a lane, the row of 16 lanes, the two rows
+        return _wave_sum(_sumsq4(x))  # 4 a lane, the row of 16 lanes, the two rows
     # 8 a lane x 16 lanes there: lanes 2 b, 2 b + 1 here are its lane b, whose in-lane sum is
     # (fma(e0,e0,e2^2) + fma(e4,e4,e6^2)) + (fma(e1,e1,e3^2) + fma(e5,e5,e7^2)); then xor 8, 4, 2, 1
     t0 = _xor_add(fmath.fma(x[0], x[0], x[2] * x[2]), 1)
@@ -916,53 +774,31 @@ def _idle(c):
     c.barrier()
 
 
-def unit_roles(upc: int, NP: int, L: int) -> list:
+def unit_roles(upc: int, L: int) -> list:
     """[(first role wave, waves, role(c, u, w))] of a job's ``16 / upc`` waves (module docstring)."""
-    half = L // 2
+    half = (
+        [list(range(L))] if upc == 2 else [list(range(L // 2)), list(range(L // 2, L))]
+    )
+    nt, nh = len(half[0]), len(half)
 
-    def conv(kind, tokens):
-        tokens = list(tokens)
-        return lambda c, u, w: _conv_wave(c, u, kind, tokens, tokens[-1] == L - 1)
+    def qk(ts):
+        return lambda c, u, w: _conv_wave(c, u, w == 1, ts, ts[-1] == L - 1)
 
-    def out(tokens):
-        tokens = list(tokens)
-        return lambda c, u, w: _out_wave(c, u, tokens, tokens[-1] == L - 1)
+    def v(ts):
+        return lambda c, u, w: _conv_wave(c, u, "v", ts, ts[-1] == L - 1)
 
-    roles = [(SPLIT, _row_wave)]
-    if upc == 1:
-        roles += [
-            (1, conv("q", range(half))),
-            (1, conv("q", range(half, L))),
-            (1, conv("k", range(half))),
-            (1, conv("k", range(half, L))),
-        ]
-        if NP == 1:
-            roles += [(1, conv("v", [j])) for j in range(L)]
-            roles += [(1, out([j])) for j in range(L)]
-        else:
-            ks = range(L // NP)  # waves of NP tokens each
-            roles += [(1, lambda c, u, w, k=k: _vpar_wave(c, u, k)) for k in ks]
-            roles += [
-                (1, lambda c, u, w, k=k: _out_wave(c, u, k, (k + 1) * NP == L))
-                for k in ks
-            ]
-    else:
-        assert NP == 1, (upc, NP)
-        roles += [(1, conv(kd, range(L))) for kd in "qkv"] + [(1, out(range(L)))]
+    def out(c, u, w):
+        toks = half[0] if nh == 1 else [w * nt + i for i in range(nt)]
+        _out_wave(c, u, toks, w == nh - 1)
+
+    roles = [(WAVES // upc // 2, _row_wave)] + [(2, qk(ts)) for ts in half]
+    roles += [(1, v(ts)) for ts in half] + [(nh, out)]
     res, w0 = [], 0
     for n, role in roles:
         res.append((w0, n, role))
         w0 += n
-    assert w0 <= WAVES // upc, (upc, NP, w0)
+    assert w0 == WAVES // upc, (upc, w0)
     return res
-
-
-def _job_unit(c, layer, job, slot, NP):
-    """The unit and part of ``job`` (= unit * NP + part)."""
-    if NP == 1:
-        return _Unit(c, layer, job, 0, slot, NP)
-    unit = job // NP
-    return _Unit(c, layer, unit, job - unit * NP, slot, NP)
 
 
 @flyc.jit
@@ -970,22 +806,19 @@ def stage_core(c, layer, base=0, mode="bid"):
     """The GDN core of ``layer`` (module docstring). Its tasks ``0 .. core_ctas(R) - 1`` run on the
     CTAs ``c.placed(base, mode)`` names; the stage's LDS is ``lds_words(R)`` words at ``c.M.W0``."""
     R = c.R
-    upc, NP = units_per_cta(R), parts_per_unit(R)
+    upc = units_per_cta(R)
     assert lds_words(R) <= c.M.WORK_WORDS, (R, c.M.WORK_WORDS)
-    assert c.L % NP == 0, (c.L, NP)
+    assert upc == 2 or c.L % 2 == 0, c.L
     rw = WAVES // upc  # waves a job
     slot = c.wave // rw
     wl = c.wave - slot * rw
-    # job = (unit, part): a CTA's share of the stage
-    njobs = GDN_HV * R * NP
-    job = c.placed(base, mode) * upc + slot
-    live = job < njobs
-    u = _job_unit(c, layer, fx.min(job, njobs - 1), slot, NP)
+    job = c.placed(base, mode) * upc + slot  # = its unit
+    live = job < GDN_HV * R
+    u = _Unit(c, layer, fx.min(job, GDN_HV * R - 1), slot)
     u.wl = wl  # the wave's index in the job
-    roles = unit_roles(upc, NP, c.L)
-    used = roles[-1][0] + roles[-1][1]
-    for w0, n, role in roles:
+    # the helper waves' code first (module docstring)
+    for w0, n, role in unit_roles(upc, c.L)[::-1]:
         if live & (wl >= w0) & (wl < w0 + n):
             role(c, u, wl - w0)
-    if (job >= njobs) | (wl >= used):
+    if job >= GDN_HV * R:
         _idle(c)

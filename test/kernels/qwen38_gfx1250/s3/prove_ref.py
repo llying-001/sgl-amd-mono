@@ -140,11 +140,11 @@ def sglang_verify(c):
     }
 
 
-def run_ref(c, parts=1):
+def run_ref(c):
     ci = c["cache_indices"].long()
     return ref.core_ref(
         c["ip"], c["conv_pool"][ci], c["conv_w"], c["a_log"], c["dt_bias"], c["norm_w"],
-        c["ssm_pool"][ci], c["R"], L, parts,
+        c["ssm_pool"][ci], c["R"], L,
     )  # fmt: skip
 
 
