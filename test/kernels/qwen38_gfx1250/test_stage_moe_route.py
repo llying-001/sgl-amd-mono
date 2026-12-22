@@ -1,4 +1,4 @@
-"""Stages ``stage_router`` and ``route`` of the Qwen3.8-Flash-Next gfx1250 launch (work package S4), each
+"""Stages ``stage_router`` and ``route`` of the Qwen3.8-Flash-Next gfx1250 launch, each
 launched alone on one MI455 against what stock SGLang computes on this GPU for the real checkpoint's
 layer-0 tensors (``s4/ref.py``):
 
@@ -29,27 +29,31 @@ gfx1250 = pytest.mark.skipif(
 ROWS = (4, 8, 16)  # 16: more than 8 block tasks a CTA (two task rounds)
 
 
-def test_sort_network_sorts():
-    """The 16-input compare-exchange network of ``topk_row`` sorts (0-1 principle, every input), and the
-    pruned network leaves the ten largest, in order, in the first ten positions."""
-    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.moe_route import (
-        sort_pairs,
-        top_pairs,
-    )
+def test_rank_loop_meets_every_lane_of_the_half():
+    """``put_lists`` ranks a tile's 16 logits by comparing each lane with the one its value has moved to after
+    i steps of xor (i & -i): every other lane once."""
+    for lane in range(16):
+        seen, at = [], lane
+        for i in range(1, 16):
+            at ^= i & -i
+            seen.append(at)
+        assert sorted(seen + [lane]) == list(range(16))
 
-    def run(pairs):
-        v = ((torch.arange(1 << 16).unsqueeze(1) >> torch.arange(16)) & 1).clone()
-        for a, b in pairs:
-            hi, lo = torch.maximum(v[:, a], v[:, b]), torch.minimum(v[:, a], v[:, b])
-            v[:, a], v[:, b] = hi, lo
-        return v
 
-    full = run(sort_pairs(16))
-    assert len(sort_pairs(16)) == 63
-    assert bool((full[:, :-1] >= full[:, 1:]).all())
-    pruned = top_pairs(16, 10)
-    assert len(pruned) < 63
-    assert torch.equal(run(pruned)[:, :10], full[:, :10])
+@pytest.mark.parametrize("S", (1, 2, 3, 4, 8, 16))
+def test_mid_and_the_lists_fit_their_region_on_lines_of_their_own(S):
+    """``mid``'s records are whole 128 B lines, and the lists, the gate logits and the go pair behind them stay
+    inside the region, the go pair on a line that holds nothing else."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import moe_route as mr
+
+    assert mr.MID_DW % 16 == 0 and mr.MID_CODE + mr.MID_SCALE <= mr.MID_DW
+    first = S * mr.MID_PAIR * mr.MID_DW
+    gates = first + S * mr.LIST_ROW
+    go = first + (S * mr.LIST_ROW + S + 31) // 16 * 16
+    assert first % 16 == gates % 16 == go % 16 == 0
+    assert go // 16 > (gates + S - 1) // 16
+    assert go < dict(LY.region_pairs(S, 1))["mid"]
 
 
 def test_route_tables_host_layout():

@@ -382,8 +382,8 @@ def check_gu(S, seed=0, case="gu", graph=False, var=()):
 # ------------------------------------------------------------------ timing
 # timeline points (lane 0 of a wave of every CTA stores the clock): name -> stamp index
 POINTS = (
-    ("entry", 0), ("rloads", 7), ("x_staged", 1), ("logits_put", 2), ("route_clr", 8), ("x_fed", 15), ("logits_in", 9), ("rt_poll", 13), ("rt_in", 14),
-    ("topk", 3), ("route", 4), ("gu_loop", 5), ("chain0", 10), ("chain1", 11), ("task_done", 12), ("gu_done", 6),
+    ("entry", 0), ("x_fed", 15), ("x_in", 7), ("x_staged", 1), ("lists_put", 2), ("gu_start", 8), ("lists_in", 9), ("ranked", 13),
+    ("ids", 3), ("issued", 5), ("chain0", 10), ("chain1", 11), ("task_done", 12), ("gu_done", 6),
 )  # fmt: skip
 TASK_BYTES = (
     2 * 20 * 1024 + 20 * 128
@@ -482,23 +482,14 @@ def check_time(S, seed=0, case="front", reps=24, var=(), mode="flush", save=True
     return res
 
 
-V = kernels.variant
-EARLY = V(gu_early=1)
-FEED = V(feed=1)
-# timing variants of a sweep (front half, x fed in the launch): what moves the latency
-SWEEP = (
-    V(feed=1, x_after=0), V(feed=1, route_hops=1), V(feed=1, route_hops=1, x_after=0), V(feed=1, gu_early=1),
-    V(feed=1, gu_dry=1),
-)  # fmt: skip
+FEED = kernels.variant(feed=1)
 
 
 def launches():
     """(case, stamps, variant) of every gate/up launch the plan builds (for the CPU precompile)."""
     out = []
-    for case in ("gu", "front"):
-        for var in ((), EARLY, V(route_hops=1)):
-            out.append((case, False, var))
-    out += [("front", True, var) for var in ((), FEED) + SWEEP]
+    out += [(case, False, ()) for case in ("gu", "front")]
+    out += [("front", True, var) for var in ((), FEED)]
     out += [("gu", True, ())]
     return out
 
@@ -511,26 +502,15 @@ CHECKS = {
     "front": lambda S: [check_gu(S, case="front")],
     "gu_graph": lambda S: [check_gu(S, graph=True)],
     "front_graph": lambda S: [check_gu(S, case="front", graph=True)],
-    "gu_early": lambda S: [check_gu(S, var=EARLY), check_gu(S, var=EARLY, graph=True)],
-    "front_early": lambda S: [
-        check_gu(S, case="front", var=EARLY),
-        check_gu(S, case="front", var=EARLY, graph=True),
-    ],
-    "hops1": lambda S: [
-        check_gu(S, var=V(route_hops=1)),
-        check_gu(S, case="front", var=V(route_hops=1)),
-    ],
     "time": lambda S: [
         check_time(S, case="front", var=FEED),
         check_time(S, case="front", var=FEED, mode="noflush"),
         check_time(S, case="front"),
         check_time(S, case="gu"),
     ],
-    "sweep": lambda S: [check_time(S, case="front", var=var) for var in SWEEP],
 }
-# the order of a full run: what the others build on first, the variants last
-PLAN = ("router", "route", "ties", "gu", "front", "gu_graph", "front_graph", "gu_early", "front_early", "hops1",
-        "time", "sweep")  # fmt: skip
+# the order of a full run: what the others build on first
+PLAN = ("router", "route", "ties", "gu", "front", "gu_graph", "front_graph", "time")
 
 
 def run_checks(S, names):

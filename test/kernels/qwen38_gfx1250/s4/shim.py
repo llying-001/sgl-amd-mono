@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """S4's test glue on B1's stage harness (``gfx1250/harness.py``): a launch that runs S4 stage bodies with
-the tuning knobs (``c.s4_opts``) and the per-wave timeline hook (``c.s4_stamp``) a test asks for, a host
+the per-wave timeline hook (``c.s4_stamp``) a test asks for, a host
 object with the raw pair access the checks use, CUDA graphs of several launches, and a dump of LDS words.
 
 Test buffers sit in the pointer table's global row: ``G_TEST0`` the timeline ([256][32] int64: lane 0 of
@@ -90,19 +90,18 @@ def feed_x(c, ticks: int):
             _stamp(c, 15, 0)
 
 
-def _enter(c, body, stamps_on, opts):
-    c.s4_opts = dict(opts or {})
+def _enter(c, body, stamps_on):
     if stamps_on:
         c.s4_stamps = c.gptr(G_STAMPS)
         c.s4_stamp = _stamp
     body(c)
 
 
-def build(name, S, body, stamps_on=False, opts=None):
+def build(name, S, body, stamps_on=False):
     """A launch whose every CTA runs ``body(c)`` (``harness.build_stage_kernel``; a wait that times out
     sets the guard's error words instead of stopping the launch). Returns the ``@flyc.jit`` launcher."""
     return harness.build_stage_kernel(
-        key_of(S), lambda c: _enter(c, body, stamps_on, opts), name=name, stop=False
+        key_of(S), lambda c: _enter(c, body, stamps_on), name=name, stop=False
     )
 
 

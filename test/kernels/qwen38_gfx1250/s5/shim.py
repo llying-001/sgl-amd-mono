@@ -210,7 +210,13 @@ def build(
             _lead(c, _ticks(lead_us))
         c.stamp(TL_START)
         md.stage_down(
-            c, 0, ("mb", c.mb(0, "h1")), out_global, feed if feed_us else None, plan
+            c,
+            0,
+            ("mb", c.mb(0, "h1")),
+            out_global,
+            feed if feed_us else None,
+            plan,
+            tap=True,
         )
         _diag_restore(saved) if diag else None
 
@@ -227,11 +233,11 @@ def route_tables_host(ids, w):
     ids int [S, 11] / w f32 [S, 11] (rank order, the shared expert last): int32 words, and the slot list."""
     S = ids.shape[0]
     L = md.RouteLayout(S)
-    rows = md.N_EXPERTS + 16
+    rows = LY.N_EXPERTS + 16
     img = torch.zeros(L.words, dtype=torch.int32)
     fimg = img.view(torch.float32)
     union = sorted(set(ids[:, :TOPK].reshape(-1).tolist()))
-    slots = union + [md.N_EXPERTS]
+    slots = union + [LY.N_EXPERTS]
     img[L.NSV] = len(slots)
     fimg[L.SHG : L.SHG + S] = w[:, TOPK].float()
     topi = torch.full((S, 16), -1, dtype=torch.int32)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """``stage_down`` of the Qwen3.8-Flash-Next gfx1250 launch (MoE down projection + routed sum + HC combine)
-alone on one MI455, against what stock SGLang computes on this GPU.
+alone on one MI455, against what stock SGLang computes on this GPU: S = 4 on whole tiles (its down outputs reach
+``dpart`` through the stage's test tap), S = 8 on shared slots.
 
 Reference (``s5/reference.py``): aiter's ``fused_moe`` called as SGLang's Quark MXFP4 scheme calls it on
 gfx1250 (A8W4), with the tensors between its kernels captured: the stage-1 mid rows (the stage's input), the
@@ -35,7 +36,38 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an MI455")
 
 
 # ------------------------------------------------------------------ the task map (no GPU)
-@pytest.mark.parametrize("S", (4, 8, 16, 32))
+@pytest.mark.parametrize("S", (1, 2, 3, 4))
+def test_whole_tiles_cover_every_row_and_channel_once(S):
+    """The whole-tiles map: every (row, output tile) on one CTA, a die writes the half of the channels that the
+    shared-slots map gives it, and so no 128 B line of ``h2`` (8 pairs a tile and branch) or ``h2ssq`` (a pair a
+    tile) is written from both dies: such a line arrives late at the CTAs that poll it."""
+    assert md.whole_tiles(S)
+    cpr, least, most = md.tile_split(S)
+    own, h2, ssq = {}, {}, {}
+    per_xcd = [0] * 8
+    for bid in range(256):
+        t, lo, n = md.tiles_of(bid, S)
+        assert n == 0 or least <= n <= most
+        per_xcd[bid % 8] += n
+        for rg in range(lo, lo + n):
+            assert (t, rg) not in own
+            own[(t, rg)] = bid
+            die = md.die_of(bid)[0]
+            assert rg // (md.NRG // 2) == die
+            for b in range(md.HC):
+                pair = t * (md.HC_DIM // 2) + b * (md.HIDDEN // 2) + rg * 8
+                h2.setdefault(pair // 16, set()).add(die)
+                ssq.setdefault(((t * md.HC + b) * md.NPART + rg) // 16, set()).add(die)
+    assert len(own) == S * md.NRG
+    assert all(len(d) == 1 for d in [*h2.values(), *ssq.values()])
+    assert max(per_xcd) - min(per_xcd) <= max(1, md.NRG * S % 8)
+
+
+def test_more_rows_take_the_shared_slots():
+    assert not any(md.whole_tiles(S) for S in (5, 6, 8, 16, 32))
+
+
+@pytest.mark.parametrize("S", (8, 16, 32))
 def test_every_down_task_has_one_wave_on_its_die(S):
     for ns in sorted({2, 11, 39, 40, md.max_slots(S) - 1, md.max_slots(S)}):
         if ns > md.max_slots(S):
