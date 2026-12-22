@@ -11,10 +11,8 @@ in another order than SGLang's) moves some of them by one bf16 step. So:
 * every pair a region holds was written with the launch's tag, and no other pool moved;
 * every stage, from the launch's own values of its inputs, gives what SGLang's ops give on
   them, within ``CHAIN_TOL`` of the row's largest value (``_check_stages``);
-* a row is within ``ROW_TOL`` (the layer's output: ``OUT_TOL``) of SGLang's recording. One
-  bf16 step in a stage's input moves SGLang's own output of a row by up to several steps, and
-  the layer chains that; so with many rows a few go past the bound with no stage at fault. Such
-  a row passes only as far as ``FLIP_TOL``, and only because the check above holds for it;
+* a row is within ``ROW_TOL`` (the layer's output: ``OUT_TOL``) of SGLang's recording: of the
+  largest value of the row there;
 * the selection is the exact top-512 of the launch's own scores, and a block it
   selects differently from SGLang sits at SGLang's cutoff, no farther from it than the
   two forwards' scores of that row differ (``_near_cutoff``); such a row attends other
@@ -178,7 +176,7 @@ def _check(bench):
         _check_chain(bench)
     _check_stages(bench)
     n = bench.host.S
-    worst, past = {}, set()
+    worst = {}
     for name, e in bench.regions.items():
         if name in PRIVATE or name == "sel" or name in CHAINED:
             continue
@@ -192,9 +190,7 @@ def _check(bench):
         for t, v in enumerate(err.tolist()):
             late = name in AFTER_SELECT and len(err) == n and t in flipped
             tol = FLIP_TOL if late else OUT_TOL if name == "h2" else ROW_TOL
-            if v > tol:  # no stage is at fault (``_check_stages``)
-                past.add((name, t, round(v, 4)))
-            assert v <= FLIP_TOL, (name, t, v, flipped)
+            assert v <= tol, (name, t, v, flipped)
     if bench.kind == "gdn" and bench.compare("a.mixx", mode="bitwise", tol=0.0).ok:
         # the FP8 GEMM and the GDN core reproduce SGLang's bits on SGLang's bits
         for name in ("ip", "og"):
@@ -227,10 +223,8 @@ def _check(bench):
     for name, err in outs:
         worst[name] = float(err.max())
         for t, v in enumerate(err.tolist()):
-            if v > (FLIP_TOL if t in flipped else OUT_TOL):
-                past.add((name, t, round(v, 4)))
-            assert v <= FLIP_TOL, (name, t, v)
-    return worst, flipped, past
+            assert v <= (FLIP_TOL if t in flipped else OUT_TOL), (name, t, v)
+    return worst, flipped
 
 
 @needs_gpu
@@ -244,13 +238,10 @@ def test_launch_matches_sglang(name, case):
         bench = StageBench(fx.step(kind, index), layer)
         launch = launch or _build(bench)
         bench.run(launch)
-        worst, flipped, past = _check(bench)
-        # the bounds were measured on these fixtures' rows: nothing there goes past them
-        assert name not in ("r1", "r2", "r1_100k") or not past, past
+        worst, flipped = _check(bench)
         print(f"{name} {kind}#{index} L{layer}: "
               + " ".join(f"{k}={v:.1e}" for k, v in worst.items() if k in ("a.mixx", "og", "h2", "x"))
-              + (f"; rows with another selection {sorted(flipped)}" if flipped else "")
-              + (f"; past the bound {sorted(past)}" if past else ""))  # fmt: skip
+              + (f"; rows with another selection {sorted(flipped)}" if flipped else ""))  # fmt: skip
 
 
 @needs_gpu
