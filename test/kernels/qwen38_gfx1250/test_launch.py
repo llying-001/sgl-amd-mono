@@ -9,8 +9,12 @@ inputs; here a stage gets the launch's own values, and the mixer (whose fp32 sum
 in another order than SGLang's) moves some of them by one bf16 step. So:
 
 * every pair a region holds was written with the launch's tag, and no other pool moved;
-* a row is within ``ROW_TOL`` (the layer's output: ``OUT_TOL``) of SGLang's largest value
-  of the row;
+* every stage, from the launch's own values of its inputs, gives what SGLang's ops give on
+  them, within ``CHAIN_TOL`` of the row's largest value (``_check_stages``);
+* a row is within ``ROW_TOL`` (the layer's output: ``OUT_TOL``) of SGLang's recording. One
+  bf16 step in a stage's input moves SGLang's own output of a row by up to several steps, and
+  the layer chains that; so with many rows a few go past the bound with no stage at fault. Such
+  a row passes only as far as ``FLIP_TOL``, and only because the check above holds for it;
 * the selection is the exact top-512 of the launch's own scores, and a block it
   selects differently from SGLang sits at SGLang's cutoff, no farther from it than the
   two forwards' scores of that row differ (``_near_cutoff``); such a row attends other
@@ -119,12 +123,62 @@ def _check_chain(bench):
     assert float(err.max()) <= CHAIN_TOL, ("og", err.tolist())
 
 
+def _bf16_region(bench, name):
+    """A bf16 region of the launch's streams that the oracle's layer regions leave out."""
+    words = bench.host.region(0, name)[:, 0].contiguous()
+    return words.view(torch.bfloat16).view(bench.host.S, -1).clone()
+
+
+def _check_stages(bench):
+    """Every stage around the attention block (``_check_chain``, the GDN core's bits) against
+    SGLang's own ops on the LAUNCH's values of the stage's inputs: the fusion or PLE streams the
+    layer starts from, both mixers, both combines behind their projection and the experts, and
+    the final mixer. What the stages before one did to its input does not count here."""
+    n, W, pre = bench.host.S, bench.W, f"model.layers.{bench.layer}."
+
+    def own(name):
+        return bench.read(name)[0].reshape(n, -1).clone()
+
+    def same(name, got, want):
+        err = _row_err(got, want)
+        assert float(err.max()) <= CHAIN_TOL, ("stage", name, err.tolist())
+
+    if bench.draft:
+        h = _bf16_region(bench, "mtp_h")
+        same(
+            "mtp_h", h, bench.step.trace["fusion"]["h"]
+        )  # (its inputs are the recording's)
+    else:
+        h = (
+            _bf16_region(bench, "ple_h")
+            if bench.layer == 1
+            else bench.host.h_in.clone()
+        )
+    a = REF.hc_site_mix(W, pre + "attn_hyper_connection.", h)
+    same("a.mixx", own("a.mixx"), a["x"])
+    proj = pre + ("o_proj" if bench.kind == "qsa" else "linear_attn.out_proj")
+    y = REF.fp8_linear(own("og"), W[proj + ".weight"], W[proj + ".weight_scale"])
+    inj = "_hyper_connection.block_inject_weight.weight"
+    h1 = own("h1")
+    same("h1", h1, REF.hc_combine(y, h, a["hn"], W[pre + "attn" + inj]))
+    m = REF.hc_site_mix(W, pre + "mlp_hyper_connection.", h1)
+    x = own("m.mixx")
+    same("m.mixx", x, m["x"])
+    y = REF.moe_block(W, pre + "mlp.", x)["y"]
+    h2 = own("h2")
+    same("h2", h2, REF.hc_combine(y, h1, m["hn"], W[pre + "mlp" + inj]))
+    if bench.key.final_mix:
+        f = REF.final_mix(W, "model.hyper_connection_mixer.", h2)
+        same("x", bench.x_buf, f["x"])
+
+
 def _check(bench):
     flipped = _flipped_rows(bench)
     if bench.kind == "qsa":
         _check_chain(bench)
+    _check_stages(bench)
     n = bench.host.S
-    worst = {}
+    worst, past = {}, set()
     for name, e in bench.regions.items():
         if name in PRIVATE or name == "sel" or name in CHAINED:
             continue
@@ -138,7 +192,9 @@ def _check(bench):
         for t, v in enumerate(err.tolist()):
             late = name in AFTER_SELECT and len(err) == n and t in flipped
             tol = FLIP_TOL if late else OUT_TOL if name == "h2" else ROW_TOL
-            assert v <= tol, (name, t, v, flipped)
+            if v > tol:  # no stage is at fault (``_check_stages``)
+                past.add((name, t, round(v, 4)))
+            assert v <= FLIP_TOL, (name, t, v, flipped)
     if bench.kind == "gdn" and bench.compare("a.mixx", mode="bitwise", tol=0.0).ok:
         # the FP8 GEMM and the GDN core reproduce SGLang's bits on SGLang's bits
         for name in ("ip", "og"):
@@ -171,8 +227,10 @@ def _check(bench):
     for name, err in outs:
         worst[name] = float(err.max())
         for t, v in enumerate(err.tolist()):
-            assert v <= (FLIP_TOL if t in flipped else OUT_TOL), (name, t, v)
-    return worst, flipped
+            if v > (FLIP_TOL if t in flipped else OUT_TOL):
+                past.add((name, t, round(v, 4)))
+            assert v <= FLIP_TOL, (name, t, v)
+    return worst, flipped, past
 
 
 @needs_gpu
@@ -186,10 +244,13 @@ def test_launch_matches_sglang(name, case):
         bench = StageBench(fx.step(kind, index), layer)
         launch = launch or _build(bench)
         bench.run(launch)
-        worst, flipped = _check(bench)
+        worst, flipped, past = _check(bench)
+        # the bounds were measured on these fixtures' rows: nothing there goes past them
+        assert name not in ("r1", "r2", "r1_100k") or not past, past
         print(f"{name} {kind}#{index} L{layer}: "
               + " ".join(f"{k}={v:.1e}" for k, v in worst.items() if k in ("a.mixx", "og", "h2", "x"))
-              + (f"; rows with another selection {sorted(flipped)}" if flipped else ""))  # fmt: skip
+              + (f"; rows with another selection {sorted(flipped)}" if flipped else "")
+              + (f"; past the bound {sorted(past)}" if past else ""))  # fmt: skip
 
 
 @needs_gpu
