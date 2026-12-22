@@ -41,7 +41,7 @@ from . import layout as LY
 from .base import make_ctx
 from .config import MonoBuild
 from .stages.gdn_core import core_ctas, stage_core
-from .stages.mix import stage_mix
+from .stages.mix import MixPlace, down_tiles, mix_ahead, stage_mix
 from .stages.moe_down import stage_down
 from .stages.moe_gu import stage_gate_up
 from .stages.moe_route import stage_router
@@ -65,8 +65,8 @@ SOURCES = kernel_sources(__name__)
 class LaunchPlace(NamedTuple):
     """Where the stages of a layer run (results do not depend on it)."""
 
-    mix_a: int  # die-ordered base slot of the attention site's 124 mixer tasks
-    mix_m: int  # of the MoE site's
+    mix_a: MixPlace  # the attention site's mixer tasks (die-ordered slots)
+    mix_m: MixPlace  # the MoE site's
     in_proj: str  # the in_proj tiles a die computes (``stage_in_proj(place=)``)
     core: int  # base of the GDN core's tasks, and its placement mode
     core_mode: str
@@ -90,13 +90,20 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     ``over``: ((field, value), ..), or ((kind, field, value), ..) for the layers of one
     kind: a measurement's changes to it.
 
-    out_proj sits past the core's CTAs where a die has room for both. The QSA prep's
+    out_proj sits past the core's CTAs where a die has room for both. The MoE mixer's down
+    tasks sit on the CTAs of die 0 that out_proj leaves idle, with as many row tiles each
+    as that takes: their weights are there when the streams arrive (the default placement
+    if they do not fit). The attention mixer keeps the default. The QSA prep's
     index tasks and q / k / v tasks sit on the top slots of the dies, which take no
     index-scoring item (``qsa_index.IndexPlace``), below its select tasks."""
-    out = min(core_ctas(R) // 2, LY.DIE_CTAS - LY.OUT_RG // 2) if kind == "gdn" else 0
+    out_die = LY.OUT_RG // LY.DIES  # out_proj tiles a die
+    idle = LY.DIE_CTAS - out_die
+    out = min(core_ctas(R) // LY.DIES, idle) if kind == "gdn" else 0
+    tiles = down_tiles(S, idle)
+    past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
     place = LaunchPlace(
-        mix_a=0,
-        mix_m=0,
+        mix_a=MixPlace(0),
+        mix_m=MixPlace(past, out, tiles) if tiles else MixPlace(0),
         in_proj="hv",
         core=0,
         core_mode="bid",
@@ -153,7 +160,9 @@ def _streams(c, layer: int, h: str, ssq: str, parts: int = LY.NPART) -> tuple:
 def launch_steps(c, key: MonoBuild, over: tuple = ()):
     """The stages of the launch in order: (name, stage, args, keywords), each run as
     ``stage(c, *args, **keywords)`` with a ``c.fresh()`` after it. (A step's pointers
-    are taken when the step is drawn, right before it runs.)"""
+    are taken when the step is drawn, right before it runs.) A fifth entry (function,
+    args, keywords), if any, runs in front of the stage: the CTAs of a coming mixer site
+    ask for its weights (``mix_ahead``)."""
     S, R = c.S, c.R
     layers = key.layers
     n = len(layers)
@@ -179,7 +188,9 @@ def launch_steps(c, key: MonoBuild, over: tuple = ()):
     for li, kind in enumerate(layers):
         at = launch_place(kind, S, R, over)
         site = (LY.P_HCA_NORM, LY.P_HCA_DOWN, LY.P_HCA_UP, LY.P_HCA_INJ)
-        yield f"{li}.mix_a", stage_mix, (li, "a", src, *site), {"base": at.mix_a}
+        yield f"{li}.mix_a", stage_mix, (li, "a", src, *site), at.mix_a._asdict()
+        weights = (LY.P_HCM_DOWN, LY.P_HCM_UP, LY.P_HCM_INJ)
+        ask_m = (mix_ahead, (li, "up", *weights), at.mix_m._asdict())
         if kind == "gdn":
             yield (
                 f"{li}.in_proj",
@@ -188,7 +199,7 @@ def launch_steps(c, key: MonoBuild, over: tuple = ()):
                 {"place": at.in_proj, "late": at.ip_late},
             )
             core = {"base": at.core, "mode": at.core_mode}
-            yield f"{li}.core", stage_core, (li,), core
+            yield f"{li}.core", stage_core, (li,), core, ask_m
         else:
             index = {"index": not reuse}
             yield f"{li}.qsa_proj", stage_qsa_proj, (li,), index
@@ -200,21 +211,28 @@ def launch_steps(c, key: MonoBuild, over: tuple = ()):
                 if key.mtp_index_stride:
                     yield f"{li}.capture", stage_qsa_capture_mtp, (li,), {}
             yield f"{li}.attn", stage_qsa_attn, (li,), {}
-            yield f"{li}.merge", stage_qsa_merge, (li,), {}
+            yield f"{li}.merge", stage_qsa_merge, (li,), {}, ask_m
         yield f"{li}.out_proj", stage_out_proj, (li, src, kind), {"base": at.out}
         h1 = _streams(c, li, "h1", "h1ssq")
         site = (LY.P_HCM_NORM, LY.P_HCM_DOWN, LY.P_HCM_UP, LY.P_HCM_INJ)
-        yield f"{li}.mix_m", stage_mix, (li, "m", h1, *site), {"base": at.mix_m}
+        yield f"{li}.mix_m", stage_mix, (li, "m", h1, *site), at.mix_m._asdict()
         yield f"{li}.router", stage_router, (li, at.router), {}
-        yield f"{li}.gate_up", stage_gate_up, (li,), {}
+        ask_a = ()  # the site after this layer: the next layer's, or the final mixer
+        weights = (LY.P_HCA_DOWN, LY.P_HCA_UP)
+        if li + 1 < n:
+            place = launch_place(layers[li + 1], S, R, over).mix_a._asdict()
+            ask_a = ((mix_ahead, (li + 1, "down", *weights, LY.P_HCA_INJ), place),)
+        elif key.final_mix:
+            ask_a = ((mix_ahead, (n + 1, "down", *weights), at.mix_a._asdict()),)
+        yield f"{li}.gate_up", stage_gate_up, (li,), {}, *ask_a
         yield f"{li}.down", stage_down, (li, h1, li == n - 1), {}
         src = _streams(c, li, "h2", "h2ssq")
 
     if key.final_mix:
         # the model-level mixer (no combine): its weights are pointer row n + 1
         site = (LY.P_HCA_NORM, LY.P_HCA_DOWN, LY.P_HCA_UP, None)
-        base = launch_place(layers[-1], S, R, over).mix_a
-        x_out = {"x_out": c.gptr(LY.G_FIN_OUT), "base": base}
+        place = launch_place(layers[-1], S, R, over).mix_a._asdict()
+        x_out = {"x_out": c.gptr(LY.G_FIN_OUT), **place}
         yield "final", stage_mix, (n + 1, "a", src, *site), x_out
 
 
@@ -278,10 +296,12 @@ def build_qwen38_flash_next_kernel(
             code_kb = measure.get("code", CODE_AHEAD)
             if const_expr(code_kb):
                 enable_scalar_prefetch()
-            for step, stage, args, kw in launch_steps(c, key, over):
+            for step, stage, args, kw, *ahead in launch_steps(c, key, over):
                 mark(step)
                 if const_expr(code_kb):
                     prefetch_code(c, code_kb)
+                for ask, ask_args, ask_kw in ahead:
+                    ask(c, *ask_args, **ask_kw)
                 inner = step == measure.get("inner")
                 c.timeline = c.gptr(LY.G_TIMELINE) if inner else None
                 stage(c, *args, **kw)

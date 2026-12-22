@@ -53,26 +53,68 @@ def _ref_cpu(h, w, ssq=None):
 # ---------------------------------------------------------------- task map (CPU)
 @pytest.mark.parametrize("S", [4, 8, 12, 16, 32])
 @pytest.mark.parametrize("inject", [True, False])
-def test_task_map(S, inject):
+@pytest.mark.parametrize("tiles", [1, 2])
+def test_task_map(S, inject, tiles):
     """The site's tasks fit one cache die, every (row tile, branch) and every output
     column group has exactly one task, and the LDS areas do not overlap."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
 
-    g = MX.mix_geom(S, inject)
+    g = MX.mix_geom(S, inject, tiles)
     assert g.TASKS <= LY.DIE_CTAS
-    assert {divmod(k, MX.KS) for k in range(g.D)} == {
-        (rg, b) for rg in range(g.TILES) for b in range(4)
-    }
+    held = [
+        (k // MX.KS * tiles + j, k % MX.KS) for k in range(g.D) for j in range(tiles)
+    ]
+    held = [(rg, b) for rg, b in held if rg < g.TILES]
+    assert sorted(held) == [(rg, b) for rg in range(g.TILES) for b in range(4)]
     assert g.U * 16 >= MX.UP_GROUPS > (g.U - 1) * 16
     ctas = [LY.task_cta(k, 0, "die") for k in range(g.TASKS)]
     assert len({LY.die_of(b) for b in ctas}) == 1 and len(set(ctas)) == g.TASKS
     m = LY.lds_map(S)
-    assert g.NCT * LY.RED_SLOT <= g.RSTD < g.HN < g.TACT < g.END <= m.PERS
+    assert tiles * g.NCT * LY.RED_SLOT <= g.RSTD < g.HN < g.TACT < g.END <= m.PERS
     # the frozen mailbox regions hold the site's private layout
     pairs = dict(LY.region_pairs(S, S // 4))
     assert pairs["a.mixd"] >= (MX.GATE_SLOT + 1) * S * 320 and MX.KS <= MX.GATE_SLOT
     assert pairs["a.injp"] == (MX.GATE_SLOT + 1) * S * 4 and pairs["a.mixx"] == S * 1280
+
+
+@pytest.mark.parametrize("kind", ["gdn", "qsa"])
+@pytest.mark.parametrize("R_", [1, 2, 8])
+def test_launch_placement(kind, R_):
+    """The launch's sites: every site on one die, a CTA one task at most, and the MoE
+    site's down tasks on CTAs without an out_proj tile."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import proj
+
+    at = launch_place(kind, 4 * R_, R_)
+    for site in (at.mix_a, at.mix_m):
+        g = MX.mix_geom(4 * R_, True, site.tiles)
+        up0 = site.base + g.D if site.base_up is None else site.base_up
+        down = {LY.task_cta(k, site.base, "die") for k in range(g.D)}
+        up = {LY.task_cta(u, up0, "die") for u in range(g.U)}
+        assert not down & up
+        assert len({LY.die_of(b) for b in down | up}) == 1
+    out = {proj.out_proj_cta(rg, at.out) for rg in range(LY.OUT_RG)}
+    assert not down & out
+
+
+def test_down_tiles_boundary():
+    """The tiles a down task holds: one while the CTAs suffice, then two, and none where
+    neither fits or the exchange slots do not hold two: the launch then takes the
+    default placement."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
+
+    one, two = MX.down_tasks(True, 1), MX.down_tasks(True, 2)
+    assert [MX.down_tiles(4, n) for n in (one, one - 1, two, two - 1)] == [1, 2, 2, 0]
+    wide = 16 * (LY.RED_SLOTS // 2 + 1)  # rows whose two tiles need more slots
+    assert MX.down_tiles(wide, one) == 1 and MX.down_tiles(wide, one - 1) == 0
+    for kind in ("gdn", "qsa"):
+        assert launch_place(kind, 4, 1).mix_m.tiles == 2
+        assert launch_place(kind, wide, 1).mix_m == MX.MixPlace(0)
 
 
 # ---------------------------------------------------------------- reference vs SGLang
@@ -195,6 +237,32 @@ def test_mix_placement(S, base):
     """The site at other die slots (one that wraps around the die boundary)."""
     lines = _run_mix(S, "mb", "a", seeds=(13,), base=base)
     print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", [1, 4, 8, 12, 32])
+@pytest.mark.parametrize("site", ["a", "final"])
+def test_mix_two_tiles(S, site):
+    """Two row tiles a down task and the up tasks at a base of their own, as the launch
+    places the MoE site: against the reference, and bit for bit the default placement."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    place = dict(base=80, base_up=0, tiles=2)
+    lines = _run_mix(S, "mb", site, seeds=(14,), graph=S in WIDTHS, **place)
+    print("\n".join(lines))
+    host = H.MixHost(S, {site: R.random_site(5, site != "final")}, "mb")
+    h, _, tok = host.streams(15)
+    got = []
+    for kw in ({}, place):
+        host.publish_streams(h, tok, site)
+        host.run(K.build_mix(S, "mb", site, **kw))
+        assert host.error_words() == [0, 0, 0]
+        got.append({k: v.clone() for k, v in host.read_mix(site).items()})
+        host.next_step()
+    for name in got[0]:
+        assert torch.equal(got[0][name], got[1][name]), name
 
 
 @needs_gpu

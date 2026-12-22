@@ -26,19 +26,25 @@ Weights are read in place, row-major bf16 as SGLang keeps them: ``hc_norm.weight
 [10240], ``input_mix_weight_down`` [320, 10240], ``input_mix_weight_up`` [10240, 320],
 ``block_inject_weight`` [4, 10240].
 
-Task map (``mix_geom``: 124 CTAs, on one cache die)
----------------------------------------------------
+Task map (``mix_geom``: 124 CTAs, or 84 with two row tiles a down task; one cache die)
+--------------------------------------------------------------------------------------
 A site is latency bound: streaming its 13 MB of weights is the small part, but a wave's
 instruction rate does not depend on what the CTA's other 15 waves do, a hand-off
 between CTAs takes a round trip (on one cache die about half of that across) and
 a poll notices it up to one poll period later. So: ONE hand-off inside the site
-(down -> up), every task on consecutive die-ordered slots of one die
-(``placed(base, "die")``), every task's weights requested before it polls, and the
-work of a task spread over all 16 waves so that no wave's path is long.
+(down -> up), every task on die-ordered slots of one die (``placed(base, "die")``),
+every task's weights requested before it polls, and the work of a task spread over all
+16 waves so that no wave's path is long.
+
+A CTA's loads return in issue order and at a limited rate, so a task that starts with
+cold weights sees its inputs late. In a launch the kernel therefore places the down
+tasks, where it can, on CTAs that the stage before leaves idle (``tiles=2``: 44 CTAs
+suffice), and has the others ask for their own lines ahead of time (``mix_ahead``).
 
 * **down**: task (row tile rg, branch b) = ``rg * 4 + b``: the 21 row tiles (20
   low-rank tiles of 16 rows + the inject tile of 4) x the 4 branches (K slices of
-  2560). Wave w holds the tile's five 32-K steps 5 w .. 5 w + 4 of the branch (40
+  2560); with ``tiles=2`` a task holds the row tiles 2 (k // 4) and + 1 of its branch
+  and multiplies both with the one staged activation. Wave w holds the tile's five 32-K steps 5 w .. 5 w + 4 of the branch (40
   VGPRs in flight before the residual stream arrives). The CTA polls the branch of
   H (a lane 4 elements a load, every wave the K range it multiplies) and the
   branch's sum-of-squares partials (a wave a row, a lane two partials a load),
@@ -48,8 +54,8 @@ work of a task spread over all 16 waves so that no wave's path is long.
 * **up**: 640 wave-level tasks of 4 output columns x the 4 branches (16 weight rows
   = one WMMA tile, K = 320 = 10 chained steps, 80 weight VGPRs in flight), 16 a CTA
   (40 CTAs). The CTA sums the 4 branch partials of every low-rank value itself
-  (one poll round, two partials a load), SiLU, bf16 -> LDS: no reducer and no
-  second hand-off. The 4
+  (one poll round, a value a lane, two partials a load), SiLU, bf16 -> LDS: no
+  reducer and no second hand-off. The 4
   branches of an output column sit in one lane pair (l, l ^ 16), so the gate, the
   product with hn and the branch mean need no LDS: the wave that ran the WMMAs
   publishes ``mixx`` (and the final mixer's global ``x_out``).
@@ -68,14 +74,17 @@ Private layout of the site's mailbox regions (frozen sizes, ``layout.region_pair
 """
 
 from types import SimpleNamespace
+from typing import NamedTuple, Optional
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr
-from flydsl.expr.typing import T
+from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr.typing import T, as_ir_value
 
 from .. import layout as LY
 from ..base import (
@@ -107,9 +116,11 @@ __all__ = [
     "combine_apply",
     "combine_fetch",
     "combine_rows",
+    "mix_ahead",
     "mix_geom",
     "stage_mix",
     "GATE_SLOT",
+    "MixPlace",
     "TL_MIX",
     "TL_ARR",
     "TL_HN",
@@ -133,7 +144,12 @@ GATE_SLOT = LY.MIX_KSPLIT - 1  # slot 9 of ``injp`` (the gate) and of ``mixd`` (
 RSTD_PAIR = HC_LOWRANK // 2  # first rstd pair of a row in ``mixd`` slot 9
 B_AHEAD = 6  # WMMA B operands read from LDS ahead of their WMMA (8 VGPRs each)
 HN_CHUNK = 10  # H quads a thread polls and norms a round (S <= 8: all of them)
-TT_CHUNK = 10  # loads of partials a thread sums a poll round (S <= 8: all of them)
+TT_CHUNK = 5  # values (two loads each) a thread sums a poll round (S <= 8: all of them)
+LINE = 128  # bytes of an L2 line
+# cache policy of ``mix_ahead``'s prefetches: TH = 1, SCOPE = device. With TH = 0 a prefetch
+# is speculative and dropped when the CTA's TLB does not hold the page (ISA manual, 4.1.6),
+# which is the case for a weight's first access.
+AHEAD_POLICY = 1 | (2 << 3)
 assert KSL % (32 * WAVES) == 0 and KS < GATE_SLOT
 
 # timeline points of a stamping build (thread 0 of a CTA), counted from the site's
@@ -146,18 +162,43 @@ TL_ARR, TL_HN, TL_MM, TL_PART, TL_DARR, TL_TT, TL_X = range(7)
 TL_ALL = (TL_ARR, TL_HN, TL_MM, TL_PART, TL_DARR, TL_TT, TL_X)
 
 
-def mix_geom(S: int, inject: bool = True) -> SimpleNamespace:
+class MixPlace(NamedTuple):
+    """Where a site's tasks run (``stage_mix``'s arguments of the same names)."""
+
+    base: int = 0
+    base_up: Optional[int] = None
+    tiles: int = 1
+
+
+def down_tasks(inject: bool = True, tiles: int = 1) -> int:
+    """The down tasks of a site: its row tiles, ``tiles`` a task, for every branch."""
+    return -(-(DOWN_TILES + (1 if inject else 0)) // tiles) * KS
+
+
+def down_tiles(S: int, ctas: int) -> int:
+    """The fewest row tiles a down task has to hold for the down tasks of a site of S
+    rows to fit on ``ctas`` CTAs; 0: they do not fit (a tile takes an exchange slot a
+    column tile)."""
+    for tiles in range(1, min(2, LY.RED_SLOTS // LY.nct(S)) + 1):
+        if down_tasks(True, tiles) <= ctas:
+            return tiles
+    return 0
+
+
+def mix_geom(S: int, inject: bool = True, tiles: int = 1) -> SimpleNamespace:
     """The task map and LDS offsets of a mixer site of S rows (free of FlyDSL: the
-    host side uses it too). ``inject``: the site has a combine (not the final mixer)."""
+    host side uses it too). ``inject``: the site has a combine (not the final mixer).
+    ``tiles``: the row tiles a down task holds (1 or 2)."""
     g = SimpleNamespace()
     g.S, g.NCT = S, LY.nct(S)
     g.inject = inject
     g.TILES = DOWN_TILES + (1 if inject else 0)
-    g.D = g.TILES * KS  # down tasks: rg * KS + branch
+    g.PER = tiles
+    g.D = down_tasks(inject, tiles)  # down tasks: (rg // PER) * KS + branch
     g.U = -(-UP_GROUPS // WAVES)  # up tasks: 16 wave tasks each
     g.TASKS = g.D + g.U
     # LDS (words): the accumulator exchange slots [ct] (below W0), then the work area
-    assert g.NCT <= LY.RED_SLOTS
+    assert tiles in (1, 2) and tiles * g.NCT <= LY.RED_SLOTS
     # (activation rows: 16 slots a column tile, rows >= S unwritten. A lane of a WMMA
     # column >= S reads its own slot: clamped to row S - 1 the lanes of a half would
     # read one address, which the LDS serves one lane at a time)
@@ -189,28 +230,35 @@ def _brow(c, act_off, stride, k):
     return lambda ct: act_off + (c.m + 16 * ct) * stride + k // 2 + c.h * 8
 
 
-def _chain(c, units, nct):
-    """``units`` multiplied in order into one accumulator a column tile, from zero
-    (``base.mma_units`` with the B operands read ahead): an LDS load takes
-    a while to return, and left to itself LLVM issues a unit's B load right before its
-    WMMA, so the chain takes one LDS latency a step. Here the B operands of the
-    first ``B_AHEAD`` units are requested up front and one more after each WMMA
-    (``pin`` keeps a load behind the WMMA traced before it; what LLVM makes of it
-    at S <= 16: the loads of 3 - 4 units in flight at every WMMA)."""
+def _chain(c, tiles, nct):
+    """Each row tile's ``units`` multiplied in order into one accumulator a column tile,
+    from zero (``base.mma_units`` with the B operands, the same for every tile, read
+    ahead) -> [tile][column tile]. An LDS load takes a while to return, and left to
+    itself LLVM issues a unit's B load right before its WMMA, so the chain takes one LDS
+    latency a step. Here the B operands of the first ``B_AHEAD`` units are requested up
+    front and one more after each WMMA (``pin`` keeps a load behind the WMMA traced
+    before it; what LLVM makes of it at S <= 16: the loads of 3 - 4 units in flight at
+    every WMMA)."""
     ahead = B_AHEAD if nct == 1 else B_AHEAD // 2
-    n = len(units)
-    acc = c.zero_acc(nct)
-    bw = {
-        j: [load_b(c, units[j], ct) for ct in range(nct)] for j in range(min(ahead, n))
-    }
+    n = len(tiles[0])
+    accs = [c.zero_acc(nct) for _ in tiles]
+
+    def operand(j):
+        return [load_b(c, tiles[0][j], ct) for ct in range(nct)]
+
+    bw = {j: operand(j) for j in range(min(ahead, n))}
     for j in range(n):
         b = bw.pop(j)
-        acc = [mul_b(c, units[j], b[ct], acc[ct], ct) for ct in range(nct)]
+        accs = [
+            [mul_b(c, units[j], b[ct], acc[ct], ct) for ct in range(nct)]
+            for units, acc in zip(tiles, accs)
+        ]
         if j + 1 < n:
-            pin(acc)
+            for acc in accs:
+                pin(acc)
         if j + ahead < n:
-            bw[j + ahead] = [load_b(c, units[j + ahead], ct) for ct in range(nct)]
-    return acc
+            bw[j + ahead] = operand(j + ahead)
+    return accs
 
 
 def _ld2(r, word):
@@ -392,24 +440,26 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
 
 
 @flyc.jit
-def _down_emit(c, g, mixd, injp, rg, br):
-    """The tile's partials from the exchange slot: value v = (row t, weight row r) on
-    thread v (rounds of 512; a wave without values skips): the fp32 sum over the 16
-    waves -> ``mixd`` pair 4 (t 320 + i) + br. The inject tile (4 rows): -> ``injp``
+def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
+    """The partials of row tile ``rg`` from exchange slot ``tile``: value v = (row t,
+    weight row r) on thread v of the waves from ``wave0`` on (rounds of 512; a wave
+    without values skips): the fp32 sum over the 16 waves -> ``mixd`` pair 4 (t 320 + i) + br. The inject tile (4 rows): -> ``injp``
     slot ``br``, and its branch-3 task polls the three other partials, sums in
     branch order and publishes the combine gate."""
     S, nct = c.S, c.NCT
     nv = 16 * S
     ps = fresh(c.tid0)
     for i in range_constexpr((nv + THREADS - 1) // THREADS):
-        if c.wave * WAVE + i * THREADS < nv:
-            v = ps + i * THREADS
+        off = i * THREADS - wave0 * WAVE
+        v0 = c.wave * WAVE + off
+        if (v0 >= 0) & (v0 < nv):
+            v = ps + off
             # (16 S is below a wave's 32 values when S = 1: a row a lane half)
             ok = v < nv
             vc = fx.min(v, nv - 1)
             t = _div(vc, 16)
             r = _mod(vc, 16)
-            own = c.red_rows(0, WAVES, r, t, 0, nct)
+            own = c.red_rows(0, WAVES, r, t, tile, nct)
             if rg < DOWN_TILES:
                 if ok:
                     c.put(mixd, (t * HC_LOWRANK + rg * 16 + r) * KS + br, own)
@@ -431,28 +481,22 @@ def _down_emit(c, g, mixd, injp, rg, br):
                         c.put(injp, (GATE_SLOT * S + t) * HC + r, gate)
 
 
-@flyc.jit
-def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
-    """Down task ``k`` = (row tile k // 4, branch k % 4) of this CTA."""
-    nct = c.NCT
-    rg = _div(k, KS)
-    br = _mod(k, KS)
-    step0 = (
-        br * (KSL // 32) + c.wave * DN_STEPS
-    )  # this wave's first 32-K step of the row
-    mixd = c.mb(layer, hc + ".mixd")
-    # ---- the weights first: the wave's 5 steps in flight before any poll
-    if const_expr(g.inject):
+def _down_units(c, g, layer, p_down, p_inj, rg, step0):
+    """The wave's 5 weight steps of row tile ``rg``, in flight (no traffic for a tile
+    past the site's last)."""
+    if g.inject:
         is_inj = rg == DOWN_TILES
         addr = is_inj.select(c.ptr(layer, p_inj), c.ptr(layer, p_down))
         row = is_inj.select(c.m & (HC - 1), rg * 16 + c.m)
         nb = is_inj.select(fx.Int32(HC * HC_DIM * 2), fx.Int32(HC_LOWRANK * HC_DIM * 2))
+        if g.PER * (g.D // KS) > g.TILES:
+            nb = (rg < g.TILES).select(nb, fx.Int32(0))
         r_w = rsrc(addr, fx.Int64(nb))
     else:
         row = rg * 16 + c.m
         r_w = rsrc(c.ptr(layer, p_down), HC_LOWRANK * HC_DIM * 2)
     base = fresh(row * (HC_DIM // 2) + c.h * 8 + step0 * 16) & 0x1FFFFFFF
-    units = [
+    return [
         unit_bf16(
             c,
             r_w,
@@ -464,16 +508,43 @@ def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
         )
         for e in range(DN_STEPS)
     ]
+
+
+@flyc.jit
+def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
+    """Down task ``k`` of this CTA: row tiles ``PER (k // 4)`` .., branch k % 4."""
+    nct = c.NCT
+    rg = _div(k, KS) * g.PER
+    br = _mod(k, KS)
+    step0 = (
+        br * (KSL // 32) + c.wave * DN_STEPS
+    )  # this wave's first 32-K step of the row
+    mixd = c.mb(layer, hc + ".mixd")
+    # ---- the weights first: the wave's 5 steps a tile in flight before any poll
+    tiles = [
+        _down_units(c, g, layer, p_down, p_inj, rg + j, step0) for j in range(g.PER)
+    ]
     # ---- the residual stream's branch, normed, into LDS
     _down_stage_hn(c, g, src, rsrc(c.ptr(layer, p_norm)), mixd, rg, br, tl, tlp)
     if const_expr(TL_HN in tlp):
         c.stamp(tl + TL_HN)
-    # ---- multiply; the 16 waves' accumulators through the exchange slot
-    c.store_acc(_chain(c, units, nct), 0, nct)
+    # ---- multiply; the 16 waves' accumulators through the exchange slots
+    accs = _chain(c, tiles, nct)
+    for j in range_constexpr(g.PER):
+        c.store_acc(accs[j], j, nct)
     if const_expr(TL_MM in tlp):
         c.stamp(tl + TL_MM)
     c.barrier()
-    _down_emit(c, g, mixd, c.mb(layer, hc + ".injp"), rg, br)
+    injp = c.mb(layer, hc + ".injp")
+    if const_expr(g.PER == 1):
+        _down_emit(c, g, mixd, injp, rg, br, 0, 0)
+    else:
+        # the tiles' values side by side on the waves, where they fit
+        nw = -(-16 * c.S // WAVE)
+        for j in range_constexpr(g.PER):
+            if rg + j < g.TILES:
+                w0 = j * nw if g.PER * nw <= WAVES else 0
+                _down_emit(c, g, mixd, injp, rg + j, br, j, w0)
     if const_expr(TL_PART in tlp):
         c.stamp(tl + TL_PART)
 
@@ -552,30 +623,27 @@ def _up_hn(c, g, layer, hc, src, p_norm, cg, wlive):
 def _up_stage_tt(c, g, mixd, tl, tlp):
     """LDS TACT [S][320] bf16 := tt = bf16(silu(d / 4)), d the sum of the 4 branch
     partials of a value (``mixd`` pairs 4 v .. 4 v + 3, v = t * 320 + i; summed in
-    branch order). Load p (thread p, rounds of 512) is the two pairs of branches
-    2 (p % 2), + 1 of value p // 2: a lane pair (l, l ^ 1) holds a value, a lane quad
-    the bf16 pair (i, i + 1), which its first lane stores. ``TT_CHUNK`` loads a lane
-    a poll round. Ends with the barrier."""
-    S = c.S
-    nl = 2 * S * HC_LOWRANK  # loads: two a value
-    ni = (nl + THREADS - 1) // THREADS
+    branch order). Thread v (rounds of 512) holds value v, its partials in two loads; a
+    lane pair (l, l ^ 1) holds the bf16 pair (i, i + 1), which its even lane stores.
+    ``TT_CHUNK`` values a lane a poll round. Ends with the barrier."""
+    nv = c.S * HC_LOWRANK
+    ni = (nv + THREADS - 1) // THREADS
     for i0 in range_constexpr(0, ni, TT_CHUNK):
-        ii = range(i0, min(i0 + TT_CHUNK, ni))
-        ps = [c.tid + i * THREADS for i in ii]
-        oks = [p < nl for p in ps]
-        got = c.poll([(mixd, 2 * ps[j], 2, oks[j]) for j in range(len(ii))], TT_CHUNK)
+        vs = [c.tid + i * THREADS for i in range(i0, min(i0 + TT_CHUNK, ni))]
+        got = c.poll(
+            [(mixd, v * KS + 2 * e, 2, v < nv) for v in vs for e in range(2)],
+            2 * TT_CHUNK,
+        )
         if const_expr(i0 == 0 and TL_DARR in tlp):
             c.stamp(tl + TL_DARR)
-        for j in range_constexpr(len(ii)):
-            w0 = got[j][0].bitcast(fx.Float32)
-            w1 = got[j][1].bitcast(fx.Float32)
-            # the even lane: branches 0, 1 (its own load), then 2, 3 (its neighbour's)
-            d = ((w0 + w1) + xshfl(w0, 1)) + xshfl(w1, 1)
+        for j in range_constexpr(len(vs)):
+            w = [got[2 * j + b // 2][b % 2].bitcast(fx.Float32) for b in range(KS)]
+            d = ((w[0] + w[1]) + w[2]) + w[3]
             a = d * (1.0 / HC)
             y = a * sigmoid(a)
-            yn = xshfl(y, 2)  # value v + 1: the other element of the bf16 pair
-            if oks[j] & ((c.lane & 3) == 0):
-                v = ps[j] >> 1
+            yn = xshfl(y, 1)  # value v + 1: the other element of the bf16 pair
+            v = vs[j]
+            if (v < nv) & ((c.lane & 1) == 0):
                 t = v // HC_LOWRANK
                 fx.ptr_store(
                     bf16_pair(y, yn),
@@ -592,7 +660,7 @@ def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
     (4..7), lane ^ 16 the other two branches. Lanes h = 0 publish."""
     S, nct = c.S, c.NCT
     j0 = cg * UP_COLS
-    acc = _chain(c, units, nct)
+    acc = _chain(c, [units], nct)[0]
     for ct in range_constexpr(nct):
         t = c.m + 16 * ct
         part = []
@@ -647,6 +715,8 @@ def stage_mix(
     mode="die",
     tl=TL_MIX,
     tlp=TL_ALL,
+    base_up=None,
+    tiles=1,
 ):
     """The HC mixer site ``hc`` ("a" / "m") of pointer-table row ``layer``:
     x[t] = mean_b sigmoid(W_up silu(W_down hn[t] / 4))_b * hn[t]_b -> mailbox
@@ -657,17 +727,85 @@ def stage_mix(
     "mb" / "global") or ``("embed", table)`` (``base.py``, residual sources).
     ``p_norm`` / ``p_down`` / ``p_up`` / ``p_inj``: the site's ``layout.P_HC*`` slots;
     ``p_inj=None``: no combine (the final mixer). ``x_out``: a global bf16 [S][2560]
-    buffer that also gets x (the final mixer's ``G_FIN_OUT``). ``base`` / ``mode``:
-    the placement of the site's ``mix_geom(S).TASKS`` = 124 tasks (84 down tasks,
-    then 40 up tasks): with "die" they fill consecutive slots of one cache die when
-    ``base % 128 <= 4``. ``tl`` / ``tlp``: first timeline point and the enabled
-    points of the site's stamps (a stamping build)."""
-    g = mix_geom(c.S, p_inj is not None)
+    buffer that also gets x (the final mixer's ``G_FIN_OUT``).
+
+    ``base`` / ``mode`` / ``base_up`` / ``tiles`` (``MixPlace``): the placement. The down
+    tasks (84; 44 with ``tiles=2``, two row tiles a task) are placed at ``base``, the 40
+    up tasks at ``base_up``, default behind them. With "die" they fill consecutive slots
+    of one cache die: keep both ranges on one die, and apart. ``tl`` / ``tlp``: first
+    timeline point and the enabled points of the site's stamps (a stamping build)."""
+    g = mix_geom(c.S, p_inj is not None, tiles)
     k = c.placed(base, mode)
+    u = c.placed(base + g.D if base_up is None else base_up, mode)
     if k < g.D:
         _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp)
-    if (k >= g.D) & (k < g.TASKS):
-        _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, k - g.D, tl, tlp)
+    if u < g.U:
+        _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, u, tl, tlp)
+
+
+def _ask(addr):
+    """Prefetch the L2 line at ``addr``: nothing returns and nothing waits for it."""
+    p = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr)))
+    rocdl.global_prefetch(
+        p.result, cache_policy=ir.IntegerAttr.get(T.i32, AHEAD_POLICY)
+    )
+
+
+@flyc.jit
+def _ask_down(c, g, down, inj, k):
+    """The lines of down task ``k``: 16 rows (the inject tile: 4) x 40 lines a tile."""
+    row_lines, per = HC_DIM * 2 // LINE, KSL * 2 // LINE
+    br = _mod(k, KS)
+    for j in range_constexpr(g.PER):
+        rg = _div(k, KS) * g.PER + j
+        row0, rows, base = rg * 16, fx.Int32(16), down
+        if const_expr(g.inject):
+            is_inj = rg == DOWN_TILES
+            row0 = is_inj.select(fx.Int32(0), row0)
+            rows = is_inj.select(fx.Int32(HC), rows)
+            base = is_inj.select(inj, down)
+        rows = (rg < g.TILES).select(rows, fx.Int32(0))
+        for i in range_constexpr(-(-16 * per // THREADS)):
+            q = c.tid + i * THREADS
+            row = q // per
+            if row < rows:
+                line = (row0 + row) * row_lines + br * per + q - row * per
+                _ask(base + fx.Int64(line) * LINE)
+
+
+@flyc.jit
+def _ask_up(c, up, u):
+    """The lines of up task ``u``: 64 rows of 640 B in a piece, one a branch."""
+    row_lines, per = HC_LOWRANK * 2 // LINE, WAVES * UP_COLS * HC_LOWRANK * 2 // LINE
+    for i in range_constexpr(-(-HC * per // THREADS)):
+        q = c.tid + i * THREADS
+        if q < HC * per:
+            b = q // per
+            line = (b * HIDDEN + u * WAVES * UP_COLS) * row_lines + q - b * per
+            _ask(up + fx.Int64(line) * LINE)
+
+
+@flyc.jit
+def mix_ahead(
+    c, layer, part, p_down, p_up, p_inj=None, base=0, mode="die", base_up=None, tiles=1
+):
+    """The CTAs of a later ``stage_mix`` with the same arguments prefetch the weight
+    lines that their own ``part`` ("down" / "up") tasks will load. The same CTAs, not idle
+    ones: those would fill the L2, but not the TLB of the CTA that loads. Call it a stage
+    or two ahead."""
+    assert part in ("down", "up"), part
+    g = mix_geom(c.S, p_inj is not None, tiles)
+    if const_expr(part == "down"):
+        k = c.placed(base, mode)
+        down = c.ptr(layer, p_down)
+        inj = c.ptr(layer, p_inj) if g.inject else None
+        if k < g.D:
+            _ask_down(c, g, down, inj, k)
+    else:
+        u = c.placed(base + g.D if base_up is None else base_up, mode)
+        up = c.ptr(layer, p_up)
+        if u < g.U:
+            _ask_up(c, up, u)
 
 
 # ====================================================================== combine
