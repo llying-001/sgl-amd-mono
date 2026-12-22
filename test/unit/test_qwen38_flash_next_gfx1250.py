@@ -147,6 +147,36 @@ def test_the_kv_cache_is_bf16_or_fp8_e4m3_for_the_target_and_the_draft():
         assert name not in args["speculative_draft_kv_cache_dtype"]
 
 
+# (--kv-cache-dtype, --speculative-draft-kv-cache-dtype) -> (target, draft) in FP8
+KV_MIXES = [
+    ("auto", None, (False, False)),
+    ("fp8_e4m3", "bf16", (True, False)),
+    ("bfloat16", "fp8_e4m3", (False, True)),
+    ("fp8_e4m3", "fp8_e4m3", (True, True)),
+]
+
+
+@pytest.mark.parametrize("kv,draft_kv,fp8", KV_MIXES)
+def test_the_targets_and_the_drafts_kv_dtype_are_chosen_apart(kv, draft_kv, fp8):
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+    args = q38.SPEC.requires.server_args
+    assert kv in args["kv_cache_dtype"]
+    assert draft_kv in args["speculative_draft_kv_cache_dtype"]
+    # the dtypes SGLang gives the two pools, then the build each pool gets
+    for is_draft, want in enumerate(fp8):
+        _, dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=kv, quant_config=None, model_dtype=torch.bfloat16,
+            is_draft_worker=bool(is_draft), is_dflash=False,
+            speculative_draft_attention_backend="aiter",
+            speculative_draft_kv_cache_dtype=draft_kv,
+        )  # fmt: skip
+        assert dtype in runner.KV_DTYPES
+        kvp = _qsa_pool(kv_dtype=dtype)
+        assert runner.qsa_cache_reasons(kvp, 3) == []
+        assert runner.kv_is_fp8(kvp, 3) is want
+
+
 def test_native_fp8_is_refused():
     fp8 = _replace(VL, quantization_config=FP8_QUANT)
     assert q38._block_fp8(fp8) is True and q38._supported_format(fp8) is None
