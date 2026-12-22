@@ -70,34 +70,32 @@ def _key(S, kind="gdn", L=4):
 
 
 # ---------------------------------------------------------------- kernels under test
-GATE, PACK = P.GATE_LANES, P.PACK_ACT  # the stages' defaults
+GATE, LOOK = P.GATE_LANES, P.LOOK  # the stages' defaults
 
 
-def _traced(body, detail=False, landed=False, gate=None, pack=None):
+def _traced(body, detail=False, landed=False, gate=None, look=None):
     """``body(c)`` traced with the stages' timeline marks (``P.TL_DETAIL``), the
-    weights-landed probe, the poll gate (``P.GATE_LANES``) and the packed activation
-    operand (``P.PACK_ACT``) switched as asked (None: the stages' defaults)."""
+    weights-landed probe, the poll gate (``P.GATE_LANES``) and the activation operands in
+    flight (``P.LOOK``) switched as asked (None: the stages' defaults)."""
 
     lanes = GATE if gate is None else gate
-    packed = PACK if pack is None else pack
+    ahead = LOOK if look is None else look
 
     def run(c):
         P.TL_DETAIL, P.PROBE_LANDED = detail, landed
-        P.GATE_LANES, P.PACK_ACT = lanes, packed
+        P.GATE_LANES, P.LOOK = lanes, ahead
         try:
             body(c)
         finally:
             P.TL_DETAIL, P.PROBE_LANDED = False, False
-            P.GATE_LANES, P.PACK_ACT = GATE, PACK
+            P.GATE_LANES, P.LOOK = GATE, LOOK
 
     return flyc.jit(run)
 
 
-def _sw(gate, pack):
+def _sw(gate, look):
     """A kernel-name suffix of the non-default switches."""
-    return ("" if gate is None else f"_g{gate}") + (
-        "" if pack is None else f"_p{int(pack)}"
-    )
+    return ("" if gate is None else f"_g{gate}") + ("" if look is None else f"_a{look}")
 
 
 def build_in_proj(
@@ -110,7 +108,7 @@ def build_in_proj(
     late=None,
     detail=False,
     gate=None,
-    pack=None,
+    look=None,
     key=None,
     tag="",
 ):
@@ -126,9 +124,9 @@ def build_in_proj(
             detail or landed,
             landed,
             gate,
-            pack,
+            look,
         ),
-        name=f"in_proj_{what}_l{int(landed)}_d{int(detail)}{_sw(gate, pack)}{tag}",
+        name=f"in_proj_{what}_l{int(landed)}_d{int(detail)}{_sw(gate, look)}{tag}",
         stamps=stamps,
     )
 
@@ -141,7 +139,7 @@ def build_qsa_proj(
     detail=False,
     L=4,
     gate=None,
-    pack=None,
+    look=None,
     key=None,
     tag="",
 ):
@@ -150,9 +148,9 @@ def build_qsa_proj(
     return build_stage_kernel(
         key or _key(S, "qsa", L),
         _traced(
-            lambda c: P.stage_qsa_proj(c, 0, index, sk=sk), detail, False, gate, pack
+            lambda c: P.stage_qsa_proj(c, 0, index, sk=sk), detail, False, gate, look
         ),
-        name=f"qsa_proj_i{int(index)}_sk{sk}_d{int(detail)}{_sw(gate, pack)}{tag}",
+        name=f"qsa_proj_i{int(index)}_sk{sk}_d{int(detail)}{_sw(gate, look)}{tag}",
         stamps=stamps,
     )
 
@@ -171,7 +169,7 @@ def build_out_proj(
     detail=False,
     L=4,
     gate=None,
-    pack=None,
+    look=None,
     key=None,
     tag="",
     s1=False,
@@ -230,8 +228,8 @@ def build_out_proj(
 
     return build_stage_kernel(
         key or _key(S, kind, L),
-        _traced(body, detail, False, gate, pack),
-        name=f"out_proj_{kind}_{src}_d{int(dump)}_{mode}{base}_k{ks}_sk{sk}_r{int(relay)}_d{int(detail)}{_sw(gate, pack)}{tag}_c{int(s1)}",
+        _traced(body, detail, False, gate, look),
+        name=f"out_proj_{kind}_{src}_d{int(dump)}_{mode}{base}_k{ks}_sk{sk}_r{int(relay)}_d{int(detail)}{_sw(gate, look)}{tag}_c{int(s1)}",
         stamps=stamps,
     )
 
@@ -350,7 +348,7 @@ def build_late(stage, S, delay_ticks, **kw):
     tag = "".join(ch if ch.isalnum() else "_" for ch in str(sorted(kw.items())))
     return build_stage_kernel(
         _key(S, kind),
-        _traced(body, kw.get("detail", False), False, kw.get("gate"), kw.get("pack")),
+        _traced(body, kw.get("detail", False), False, kw.get("gate"), kw.get("look")),
         name=f"late_{stage}_{delay_ticks}_{tag}",
         stamps=True,
     )
@@ -1242,8 +1240,8 @@ LATE_TICKS = (
 )
 
 
-# (stage, its arguments; "gate" / "pack": the stages' switches (what the poll gate
-# and the packed activation operand buy); "detail": a build with the stages' marks;
+# (stage, its arguments; "gate" / "look": the stages' switches (what the poll gate
+# and the operands loaded ahead buy); "detail": a build with the stages' marks;
 # "s1": out_proj with package S1's ``combine_rows`` after the GEMM)
 LATE_CASES = [
     ("in_proj", {}),
@@ -1251,15 +1249,15 @@ LATE_CASES = [
     ("in_proj", {"late": IP_LATE, "relay": False}),
     ("in_proj", {"late": IP_SITE, "site": True}),
     ("in_proj", {"gate": 0}),
-    ("in_proj", {"pack": False}),
+    ("in_proj", {"look": 1}),
     ("in_proj", {"detail": True}),
     ("qsa_proj", {}),
     ("qsa_proj", {"site": True}),
-    ("qsa_proj", {"pack": False}),
+    ("qsa_proj", {"look": 1}),
     ("qsa_proj", {"detail": True}),
     ("out_proj", {}),
     ("out_proj", {"gate": 0}),
-    ("out_proj", {"pack": False}),
+    ("out_proj", {"look": 1}),
     ("out_proj", {"s1": True}),
     ("out_proj", {"detail": True}),
 ]

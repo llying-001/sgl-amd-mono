@@ -58,13 +58,12 @@ The last wave of a tile emits from its registers: lane (m, h) holds ``D[rows 8 h
 8 h + 7][token m]``, i.e. 4 bf16 pairs of token m (8 B a lane and instruction, two
 half-wave store instructions: less than 256 B each).
 
-**LDS instructions.** An LDS load costs a wave about as much as two WMMAs,
-whatever its lanes read (``s2/probe_wmma.py``: 16 rows or 13
-lanes on one address, the same). With four ``ds_load_b128`` a chunk a chained GEMM
-spends most of a step on them. The activation
-operand of few rows is therefore loaded packed (``_act_operand``): one load and 12
-DPP row shifts a chunk for S <= 4, two loads and 8 shifts for S <= 8. A
-wave-uniform LDS word is read at lane-dependent addresses (``_wave_words``).
+**LDS instructions.** An LDS load takes longer to return than a WMMA runs, so a chained
+GEMM that loads the activation operand of a step while it multiplies the one before waits
+for the LDS at every step. The chain keeps the operands of the next ``LOOK`` steps in
+flight, and a relay's second wave loads its first ones before the accumulator it waits
+for arrives (``_chain_ahead``). A wave-uniform LDS word is read at lane-dependent
+addresses (``_wave_words``).
 
 **The gate.** 256 CTAs polling the whole activation (12.6 MB of device-scope loads a
 round at S = 4) keep the L2 busy, and repeated while the activation has not arrived
@@ -171,9 +170,9 @@ TL_DETAIL = False
 # Lanes of a staging wave that wait for a sample pair before the wave polls its
 # columns (module docstring, "The gate"); 0: no gate.
 GATE_LANES = 4
-# The activation operand of S <= 8 rows from one / two LDS loads and DPP row shifts
-# (``_act_operand``); False: four loads a chunk whatever S is.
-PACK_ACT = True
+# WMMA steps whose activation operand (16 VGPRs) a chain has in flight, for a launch of one
+# column tile (S <= 16); one step for more rows: their accumulators take the registers
+LOOK = 3
 # with TL_DETAIL: the weight waves wait for their weights and mark TL_LANDED before
 # they go on (it changes the flow: the stream's rate with nothing else in the way)
 PROBE_LANDED = False
@@ -445,90 +444,53 @@ def _pin(v):
     llvm.InlineAsmOp(None, [as_ir_value(fx.Vector(v))], "", "v", has_side_effects=True)
 
 
-def _row_shl(x, n):
-    """Lane i of a 16-lane row takes lane i + n's ``x`` (DPP row shift left; the
-    last n lanes of the row are undefined)."""
-    assert 0 < n < 16, n
-    # the lanes the shift leaves out are undefined: with a defined "old" value LLVM
-    # copies it into the destination first (a move a shift)
-    return fx.Int32(
-        rocdl.update_dpp(
-            T.i32,
-            llvm.mlir_undef(T.i32),
-            fx.Int32(x).ir_value(),
-            0x100 + n,
-            0xF,
-            0xF,
-            False,
-        )
-    )
-
-
-def _act_rows(c):
-    """Row slots one packed operand load serves: 4 (S <= 4), 8 (S <= 8), else 16
-    (the plain four loads a chunk)."""
-    if not PACK_ACT or c.NCT > 1:
-        return 16
-    return 4 if c.S <= 4 else 8 if c.S <= 8 else 16
-
-
-def _act_operand(c, act, k, ct, rows=None):
+def _act_operand(c, act, k, ct):
     """This lane's FP8 activation operand of the 128-K chunk at K ``k`` (int or
     wave-uniform traced) for column tile ``ct``: 16 dwords, VGPR quad q = the 16
     bytes at K ``k + 32 q + 16 h`` of row ``m + 16 ct`` of the LDS FP8 rows ``act`` =
-    (word offset, row stride) (the layout of ``base.bcol8``).
-
-    An LDS instruction costs a wave about as much as two WMMAs: it is what a chained
-    GEMM waits for. So the operand of few rows is loaded packed: with ``rows`` = 4
-    (8) row slots, lane (m, h) loads the 16 bytes of row ``m % rows`` at K quad
-    ``m // rows`` (+ 2 for the second load at 8), i.e. one (two) ``ds_load_b128``
-    bring all four quads of the rows' lanes, and quad q of lane m < rows is lane
-    ``m + q rows``'s load: a DPP row shift (12 / 8 of them a chunk, a cycle each)
-    instead of 3 / 2 more loads. ``rows`` 16: the four loads, lane m its own row
-    slot. Columns >= S (lanes past the rows) hold whatever the LDS or the shift
-    left there: their products are never published."""
+    (word offset, row stride) (the layout of ``base.bcol8``). Columns >= S (lanes past
+    the rows) hold whatever the LDS held there: their products are never published."""
     act_off, stride = act
-    G = _act_rows(c) if rows is None else rows
     base = act_off + k // 4 + c.h * 4
-    if G == 16:
-        row = c.m + 16 * ct
-        ld = [
-            fx.Vector(
-                fx.ptr_load(c.xi + (base + row * stride + 8 * q), result_type=c.v4i)
-            )
-            for q in range(4)
-        ]
-        return fx.Vector.from_elements(
-            [ld[q][e] for q in range(4) for e in range(4)], fx.Int32
-        )
-    per = 16 // G  # quads a load brings
-    col = base + (c.m % G) * stride + (c.m // G) * 8
-    words = []
-    for j in range(4 // per):
-        ld = fx.Vector(fx.ptr_load(c.xi + (col + j * per * 8), result_type=c.v4i))
-        for i in range(per):
-            words += [ld[e] if i == 0 else _row_shl(ld[e], i * G) for e in range(4)]
-    return fx.Vector.from_elements(words, fx.Int32)
+    row = c.m + 16 * ct
+    ld = [
+        fx.Vector(fx.ptr_load(c.xi + (base + row * stride + 8 * q), result_type=c.v4i))
+        for q in range(4)
+    ]
+    return fx.Vector.from_elements(
+        [ld[q][e] for q in range(4) for e in range(4)], fx.Int32
+    )
 
 
-def _chain(c, acc, units, nct):
+def _chain_steps(units, nct):
+    """The WMMAs of a chain in order: (weight operand, K of the chunk, ``act``, column tile)."""
+    return [(w, k, act, ct) for w, k, act in units for ct in range(nct)]
+
+
+def _chain_ahead(c, units, nct):
+    """The activation operands of a chain's first steps, issued now (``_chain(ahead=)``)."""
+    steps = _chain_steps(units, nct)[: LOOK if nct == 1 else 1]
+    return [_act_operand(c, act, k, ct) for _, k, act, ct in steps]
+
+
+def _chain(c, acc, units, nct, ahead=None):
     """Chain the units (``_issue``: (weight operand, K of the chunk, ``act``)) onto
     the accumulators ``acc`` [column tile] through the WMMA's C operand, in order:
-    ``base.mma_units`` for FP8 units with the activation through ``_act_operand``.
-    The operand of the next chunk is loaded while the WMMA of this one runs, and no
-    further ahead: its loads follow a pinned use of the accumulator the WMMA before
-    left (left alone, LLVM issues the LDS loads of several chunks early and spills
-    weights for the registers). Control flow around it must be wave-uniform (a WMMA
-    needs every lane)."""
+    ``base.mma_units`` for FP8 units. The operands of the next steps (``ahead``: those of the
+    first ones, ``_chain_ahead``) are loaded while a WMMA runs, and none further ahead: a load
+    follows a pinned use of the accumulator the WMMA before left (left alone, LLVM issues the
+    LDS loads of the whole chain early and spills weights for the registers). Control flow
+    around it must be wave-uniform (a WMMA needs every lane)."""
     acc = list(acc)
-    steps = [(w, k, act, ct) for w, k, act in units for ct in range(nct)]
-    nxt = _act_operand(c, steps[0][2], steps[0][1], steps[0][3])
+    steps = _chain_steps(units, nct)
+    ops = list(_chain_ahead(c, units, nct) if ahead is None else ahead)
     for i in range_constexpr(len(steps)):
         w, _, _, ct = steps[i]
-        b = nxt
         _pin(acc[ct])
-        if const_expr(i + 1 < len(steps)):
-            nxt = _act_operand(c, steps[i + 1][2], steps[i + 1][1], steps[i + 1][3])
+        n = len(ops)
+        if const_expr(n < len(steps)):
+            ops.append(_act_operand(c, steps[n][2], steps[n][1], steps[n][3]))
+        b = ops[i]
         a = fx.Vector.from_elements(
             [fx.Vector(w[q])[e] for q in range(4) for e in range(4)], fx.Int32
         )
@@ -610,6 +572,7 @@ def _relay(c, ks, part, units, ex):
     of part k has stored), the rest after. A wave with ``part >= ks`` has no role: it
     multiplies the zeros of its empty descriptor and waits."""
     nct = len(ex)
+    ahead = _chain_ahead(c, units, nct)  # the activation rows are staged already
     for k in range_constexpr(ks - 1):
         if part > k:
             c.barrier()
@@ -623,7 +586,7 @@ def _relay(c, ks, part, units, ex):
                 fx.Float32,
             )
         )
-    acc = _chain(c, acc, units, nct)
+    acc = _chain(c, acc, units, nct, ahead)
     if part < ks - 1:
         for ct in range_constexpr(nct):
             fx.ptr_store(acc[ct], c.xs + ex[ct])
