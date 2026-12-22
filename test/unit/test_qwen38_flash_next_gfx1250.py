@@ -779,3 +779,95 @@ def test_building_the_draft_leaves_the_sharing_flag_alone():
         "if not block_fp8 and not GFX1250:" in src
         and "_turn_off_mtp_index_share" in src
     )
+
+
+# ---------------------------------------------------------------- the scratch
+def _issued(max_reqs):
+    """(runner, build key, scratch address) of every launch that steps of 1 .. ``max_reqs``
+    requests issue: a verify, a draft extend and a draft decode each."""
+    got = []
+    kw = dict(
+        embed_w=None, cos_sin=None, eos_token_id=0, device="cpu", max_reqs=max_reqs
+    )
+    kinds = ["gdn", "gdn", "gdn", "qsa"] * 12
+    verify = runner.VerifyRunner(
+        kinds=kinds, layers={}, final={}, ngram={}, ntok=q38.TOKENS, **kw
+    )
+    draft = runner.DraftRunner(views={}, layer_id=0, ntok_extend=q38.TOKENS, **kw)
+    table = SimpleNamespace(data_ptr=lambda: 0)
+
+    def draft_key(fb, *_):
+        R = fb.batch_size
+        return table, draft._build_key(
+            plan="qsa", nreq=R, ntok=fb.input_ids.numel() // R, final_mix=True,
+            first_src="mtp", mtp_index_stride=1,
+        )  # fmt: skip
+
+    n = len(verify.plans)
+    verify.prepare_step = lambda fb, pos: ([table] * n, verify.keys(fb.batch_size, {}))
+    draft.prepare_step = draft_key
+    for who, r in (("verify", verify), ("draft", draft)):
+        r._launch = lambda key, h, out, tab, scratch, *_, who=who: got.append(
+            (who, key, scratch)
+        )
+    for R in range(1, max_reqs + 1):
+        rows = R * q38.TOKENS
+        verify.launch(SimpleNamespace(batch_size=R, input_ids=torch.zeros(rows)), None)
+        for S in (rows, R):
+            ids = torch.zeros(S, dtype=torch.int64)
+            hidden = torch.zeros(S, HC_DIM, dtype=torch.bfloat16)
+            draft.launch(SimpleNamespace(batch_size=R, input_ids=ids), hidden)
+    return got, (verify, draft)  # (the runners own the buffers)
+
+
+def _regions(key, scratch):
+    """Name -> (first, end) byte address of the launch's mailbox regions."""
+    at = LY.scratch_layout(len(key.layers) + 2, key.rows, key.nreq)[0]
+    size = {n: 8 * p for n, p in LY.region_pairs(key.rows, key.nreq)}
+    return {k: (scratch + o, scratch + o + size[k.split(".", 1)[1]]) for k, o in at.items()}  # fmt: skip
+
+
+def _polled(key):
+    """The regions whose tags a launch waits for."""
+    names = []
+    for i, kind in enumerate(key.layers):
+        own = "a.mixd a.injp a.mixx m.mixd m.injp m.mixx og og_amax h1 h1ssq mid dpart h2 h2ssq"  # fmt: skip
+        own += " qp q kvnew" if kind == "qsa" else " ip"
+        if kind == "qsa" and not (key.mtp_index_stride and key.ntok == 1):
+            own += " qi cnew ilog sel cand_bl"  # (a draft decode takes the extend's selection)
+        names += [f"L{i}.{n}" for n in own.split()]
+    names += ["L0.ple_kv", "L0.ple_h", "L0.ple_ssq"] if key.ple_first else []
+    names += ["L0.mtp_h", "L0.mtp_ssq"] if key.first_src == "mtp" else []
+    return names + ([f"L{len(key.layers) + 1}.a.mixd"] if key.final_mix else [])
+
+
+@pytest.mark.parametrize("max_reqs", [2, 4])
+def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
+    # the attention hands P over as plain words (stages/qsa_attn.py): on the tags of a launch
+    # of another width, whose regions lie elsewhere, one of them passes for a tag at the step
+    # that has its value
+    pytest.importorskip("flydsl")
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.qsa_attn import P_WORDS, PART_ROW
+
+    issued, _keep = _issued(max_reqs)
+    assert len(issued) == max_reqs * (13 + 2)
+    words, tags = {}, {}
+    for who, key, scratch in issued:
+        width = (who, key.nreq, key.ntok)
+        at = _regions(key, scratch)
+        for i in (i for i, kind in enumerate(key.layers) if kind == "qsa"):
+            p0 = at[f"L{i}.part"][0]
+            words.setdefault(width, set()).update(
+                (p0 + 4 * t * PART_ROW, p0 + 4 * (t * PART_ROW + P_WORDS))
+                for t in range(key.rows)
+            )
+        tags.setdefault(width, set()).update((n, *at[n]) for n in _polled(key))
+    bad = [
+        (a, "on", name, "of", b)
+        for a in words
+        for b in tags
+        if a != b
+        for name, lo, hi in tags[b]
+        if any(p < hi and lo < q for p, q in words[a])
+    ]
+    assert not bad, bad
