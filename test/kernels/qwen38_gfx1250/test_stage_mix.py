@@ -1,0 +1,596 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3.8-Flash-Next gfx1250 monokernel, package S1: the hyper-connection (HC) mixer
+(``stage_mix``) and combine (``combine_rows``) on one MI455, each launched alone
+through the stage harness (256 CTAs x 512 threads; inputs published into mailbox
+regions / global buffers with the launch's tag, outputs read back).
+
+* the reference (``s1/ref.py``: float64 with the error envelope of fp32 accumulation
+  and of the bf16 rounding points) against SGLang's own ``GatedResidual`` on this
+  GPU (``grouped_gemma_rmsnorm`` + ``hc_mix_twopass`` + ``hc_combine_split``);
+* ``stage_mix`` for S = 4 and 8 rows (and 1 .. 32), the residual sources (mailbox,
+  global ``h_in``, token embedding rows, the PLE's output), the MoE-side site and
+  the final mixer: rstd, the fp32 down / inject partials, the combine gate and the
+  block input x, eager and under CUDA graph replay with new inputs each replay;
+* ``combine_rows``: the new streams and their sum-of-squares partials, to a mailbox
+  and to the global ``h_out``;
+* SGLang's recorded forwards (B2's fixtures): the sites of a GDN layer, of the PLE
+  layer, of the QSA layer and of the MTP draft, and the final mixer, on SGLang's
+  inputs against SGLang's outputs;
+* the chain mixer -> block -> combine -> mixer in one launch (what a layer does) and
+  its latency inside a graph replay (reported against the 3 us budget).
+
+The bound every comparison uses is stated in ``s1/ref.py``: fp32 GEMM outputs within
+1e-6 of the largest output, norm / sigmoid / SiLU within 1e-6 relative, and every
+bf16 output the rounding of a value inside that tolerance.
+"""
+
+import os
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+on_gfx1250 = (
+    torch.cuda.is_available()
+    and bool(torch.version.hip)
+    and "gfx125" in torch.cuda.get_device_properties(0).gcnArchName
+)
+needs_gpu = pytest.mark.skipif(not on_gfx1250, reason="needs a gfx1250 GPU")
+
+WIDTHS = [4, 8]
+REPLAYS = 3
+
+
+def _ref_cpu(h, w, ssq=None):
+    from s1 import ref as R
+
+    return R.mix(h.cpu(), w["norm"].cpu(), w["down"].cpu(), w["up"].cpu(), w["inj"].cpu() if "inj" in w else None,
+                 None if ssq is None else ssq.cpu())  # fmt: skip
+
+
+# ---------------------------------------------------------------- task map (CPU)
+@pytest.mark.parametrize("S", [4, 8, 12, 16, 32])
+@pytest.mark.parametrize("inject", [True, False])
+def test_task_map(S, inject):
+    """The site's tasks fit one cache die, every (row tile, branch) and every output
+    column group has exactly one task, and the LDS areas do not overlap."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
+
+    g = MX.mix_geom(S, inject)
+    assert g.TASKS <= LY.DIE_CTAS
+    assert {divmod(k, MX.KS) for k in range(g.D)} == {
+        (rg, b) for rg in range(g.TILES) for b in range(4)
+    }
+    assert g.U * 16 >= MX.UP_GROUPS > (g.U - 1) * 16
+    ctas = [LY.task_cta(k, 0, "die") for k in range(g.TASKS)]
+    assert len({LY.die_of(b) for b in ctas}) == 1 and len(set(ctas)) == g.TASKS
+    m = LY.lds_map(S)
+    assert g.NCT * LY.RED_SLOT <= g.RSTD < g.HN < g.TACT < g.END <= m.PERS
+    # the frozen mailbox regions hold the site's private layout
+    pairs = dict(LY.region_pairs(S, S // 4))
+    assert pairs["a.mixd"] >= (MX.GATE_SLOT + 1) * S * 320 and MX.KS <= MX.GATE_SLOT
+    assert pairs["a.injp"] == (MX.GATE_SLOT + 1) * S * 4 and pairs["a.mixx"] == S * 1280
+
+
+# ---------------------------------------------------------------- reference vs SGLang
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS + [1, 32])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_reference_matches_sglang(S, seed):
+    """SGLang's ``GatedResidual`` (mix and combine, as the gfx1250 decode path
+    dispatches them) lies inside the reference's envelope: the reference is the math
+    SGLang runs, rounding points included."""
+    from s1 import ref as R
+    from s1.sglang_ref import sglang_site
+
+    dev = torch.device("cuda")
+    w = R.random_site(100 + seed, device=dev)
+    h, y = R.random_streams(200 + seed + S, S, dev)
+    sg = sglang_site(w, h, y)
+    assert sg["paths"] == {
+        "mix": "hc_mix_twopass",
+        "combine": "hc_combine_split",
+        "norm": "grouped_gemma_rmsnorm",
+    }
+    ref = _ref_cpu(h, w)
+    comb = R.combine(h.cpu(), y.cpu(), ref.gate)
+    lines = []
+    ok = True
+    for good, msg in (
+        R.check_bf16("SGLang hc_norm", sg["hn"].cpu(), ref.hn_pre),
+        R.check_bf16("SGLang mix", sg["x"].cpu(), ref.x_pre),
+        R.check_bf16("SGLang combine", sg["h_new"].cpu(), comb.pre),
+    ):
+        ok &= good
+        lines.append(msg)
+    print("\n".join(lines))
+    assert ok, "\n".join(lines)
+
+
+# ---------------------------------------------------------------- stage_mix
+def _run_mix(S, kind, site, seeds=(11,), graph=True, sites=None, **kw):
+    """Launch ``stage_mix`` of one site eagerly for ``seeds[0]`` and, with ``graph``,
+    replay a captured CUDA graph for further seeds; every result against the
+    reference. Returns the report lines."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    inject = site != "final"
+    w = (sites or {}).get(site) or R.random_site(
+        7 if site == "a" else 8 if site == "m" else 9, inject
+    )
+    host = H.MixHost(S, {site: w}, kind)
+    launch = K.build_mix(S, kind, site, **kw)
+    lines = []
+
+    def verify(h, ssq, what):
+        assert host.error_words() == [0, 0, 0], what
+        got = host.read_mix(site)
+        ref = _ref_cpu(h, w, ssq)
+        ok, ls = H.check_mix({k: v.cpu() for k, v in got.items()}, ref, inject)
+        lines.extend(f"S={S} {kind} {site} {what}: {ln}" for ln in ls)
+        assert ok, "\n".join(lines)
+        assert host.written_counts(site) == H.expected_written(S, inject), what
+        if site == "final":
+            assert torch.equal(host.x_out, got["x"]), "global x_out differs from mixx"
+        return got
+
+    nparts = 64 if kind == "ple" else 160
+    # the launch's input buffers: a captured graph publishes from these
+    h_buf, _, tok_buf = host.streams(seeds[0])
+
+    def publish(tag=None):
+        return host.publish_streams(h_buf, tok_buf, site, tag=tag)
+
+    ssq = publish()
+    host.run(launch)
+    eager = verify(h_buf, ssq, "eager")
+    host.next_step()
+    if graph:
+        gr = host.capture(launch, before=lambda: publish(tag=host.tag_dev()))
+        host.back = 1  # a replay ends with the step moved on
+        for i, seed in enumerate(tuple(seeds) + (1000 + S,)):
+            h2, _, tok2 = host.streams(seed)
+            h_buf.copy_(h2)
+            if tok_buf is not None:
+                tok_buf.copy_(tok2)
+            gr.replay()
+            torch.cuda.synchronize()
+            ssq2 = None if kind == "embed" else R.ssq_partials(h_buf, nparts)
+            got = verify(h_buf, ssq2, f"replay {i}")
+            if i == 0:
+                for name in eager:
+                    assert torch.equal(got[name], eager[name]), (
+                        f"replay differs from eager in {name}"
+                    )
+    return lines
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize(
+    "kind,site",
+    [
+        ("mb", "a"),
+        ("global", "a"),
+        ("embed", "a"),
+        ("ple", "a"),
+        ("mb", "m"),
+        ("mb", "final"),
+    ],
+)
+def test_mix(S, kind, site):
+    lines = _run_mix(S, kind, site, seeds=(11, 12))
+    print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("base", [4, 130, 200])
+def test_mix_placement(S, base):
+    """The site at other die slots (one that wraps around the die boundary)."""
+    lines = _run_mix(S, "mb", "a", seeds=(13,), base=base)
+    print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", [1, 2, 12, 16, 32])
+def test_mix_wide(S):
+    """The other row counts the launch is parameterized for: a draft decode's R x 1
+    rows and the verify widths beyond R = 2 (eager only)."""
+    lines = _run_mix(S, "mb", "a", seeds=(21,), graph=False)
+    print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("site", ["L0.m", "final"])
+def test_mix_real_weights(S, site):
+    """The same on real checkpoint weights (skipped without the dump)."""
+    path = os.environ.get("S1_REAL_HC", "/s1/real_hc.pt")
+    if not os.path.exists(path):
+        pytest.skip(f"no real HC weights at {path}")
+    real = torch.load(path)[site]
+    name = "final" if site == "final" else "m"
+    lines = _run_mix(S, "mb", name, seeds=(31,), graph=False, sites={name: real})
+    print("\n".join(lines))
+
+
+# ---------------------------------------------------------------- combine_rows
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize(
+    "kind,site,out_global",
+    [
+        ("mb", "a", False),
+        ("global", "a", True),
+        ("embed", "a", False),
+        ("mb", "m", True),
+    ],
+)
+def test_combine(S, kind, site, out_global):
+    """``stage_mix`` then a stand-in block that calls ``combine_rows`` on 160 CTAs: the
+    new streams, their sum-of-squares partials, the global ``h_out`` copy; eager
+    and under graph replay."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    w = R.random_site(17 if site == "a" else 18)
+    host = H.MixHost(S, {site: w}, kind)
+    launch = K.build_combine(S, kind, site, out_global)
+    out = "h1" if site == "a" else "h2"
+    lines = []
+
+    def verify(h, y, ssq, what):
+        assert host.error_words() == [0, 0, 0], what
+        ref = _ref_cpu(h, w, ssq)
+        comb = R.combine(h.cpu(), y.cpu(), ref.gate)
+        got = host.read(K.LAYER, out).view(S, R.HC_DIM)
+        good, msg = R.check_bf16("combined streams", got.cpu(), comb.pre)
+        lines.append(f"S={S} {kind} {site} {what}: {msg}")
+        assert good, "\n".join(lines)
+        # the partials are the fp32 sums of squares of the 16 values the kernel published
+        part = host.read(K.LAYER, out + "ssq").view(S, 4, LY.NPART)
+        want = (got.double().view(S, 4, LY.NPART, 16) ** 2).sum(-1)
+        rel = ((part.double() - want).abs() / want.clamp_min(1e-30)).max().item()
+        lines.append(f"S={S} {kind} {site} {what}: ssq partials max rel err {rel:.2e}")
+        assert rel <= 1e-6, rel
+        if out_global:
+            assert torch.equal(host.h_out, got), (
+                "global h_out differs from the mailbox streams"
+            )
+            assert torch.equal(host.hout_ssq, part), "global partials differ"
+        return got
+
+    h, y, tok = host.streams(41)
+    host.y.copy_(y.float())
+    ssq = host.publish_streams(h, tok, site)
+    host.run(launch)
+    eager = verify(h, y, ssq, "eager")
+    host.next_step()
+    gr = host.capture(
+        launch, before=lambda: host.publish_streams(h, tok, site, tag=host.tag_dev())
+    )
+    host.back = 1  # a replay ends with the step moved on
+    for i, seed in enumerate((41, 42)):
+        h2, y2, tok2 = host.streams(seed)
+        h.copy_(h2)
+        host.y.copy_(y2.float())
+        if tok is not None:
+            tok.copy_(tok2)
+        gr.replay()
+        torch.cuda.synchronize()
+        got = verify(
+            h2, y2, None if kind == "embed" else R.ssq_partials(h2), f"replay {i}"
+        )
+        if i == 0:
+            assert torch.equal(got, eager), "replay differs from eager"
+    print("\n".join(lines))
+
+
+# ---------------------------------------------------------------- B2's oracle (SGLang's forward)
+# The recorded forwards of SGLang itself (fixtures of the tiny model with the real
+# geometry): the HC sites of a GDN layer, of layer 1 (its attention site reads the
+# PLE output), of the QSA layer, and of the MTP draft layer in both draft modes. The
+# launches get SGLang's bits as inputs (streams, block outputs).
+#
+# Acceptance against SGLang's outputs (``_accept``). The mixer accumulates its GEMMs
+# in fp32 in another order than SGLang's kernels, so an output is SGLang's value
+# unless a rounding on the way (hn, tt, the output itself) sits on a tie within fp32
+# accumulation tolerance: the two then differ by a bf16 step there and by what that
+# step does to everything computed from it. In bf16 steps OF THE OUTPUT this is not
+# bounded where the output cancels (1e-3 of its row's scale: a few elements in 1e4
+# come out 2 - 7 steps apart, 1e-5 of the row's scale), so the bound is stated on
+# the computation: with ``ref.py``'s envelope of SGLang's inputs (fp32 GEMMs within
+# 1e-6 of their largest output, norm / sigmoid / SiLU within 1e-6 relative, every
+# bf16 value the rounding of a value inside that)
+#   * the kernel's output lies inside the envelope,
+#   * SGLang's recorded output lies inside the same envelope (so the envelope is
+#     about SGLang's computation, not about ours), and
+#   * at most ``STEP_RATE`` of the elements are more than one bf16 step from
+#     SGLang's (B2's ``ulp`` acceptance of these regions, which the others meet).
+ORACLE_SITES = [
+    ("verify", 0, "global"),
+    ("verify", 1, "ple"),
+    ("verify", 3, "global"),
+    ("draft_extend", 0, "mtp"),
+    ("draft_decode", 0, "mtp"),
+]
+A_IN = {"global": (), "ple": ("ple_h", "ple_ssq"), "mtp": ("mtp_h", "mtp_ssq")}
+SITE_OUT = {"a": ("a.mixx", "h1", "h1ssq"), "m": ("m.mixx", "h2", "h2ssq")}
+STEP_RATE = 1e-3
+
+
+def _oracle_bench(step, layer):
+    """B2's ``StageBench`` of a recorded layer with the block output in a global
+    test buffer (G_TEST0: the attention block's y or the MoE's)."""
+    from qwen38_gfx1250.mailbox_host import StageBench
+
+    bench = StageBench(step, layer)
+    bench.y_buf = bench.t["a"]["y"].float().contiguous()
+    bench.set_test_ptr(0, bench.y_buf)
+    return bench
+
+
+def _site_in(bench, site, src_kind="global"):
+    """SGLang's streams a site of the bench's layer reads."""
+    if site == "m":
+        return bench.regions["h1"].value
+    if src_kind == "global":
+        return bench.t["h_in"]
+    return bench.regions["ple_h" if src_kind == "ple" else "mtp_h"].value
+
+
+def _oracle_ref(W, prefix, h, inject=True):
+    """``ref.py``'s envelope of a site on SGLang's streams ``h`` and weights."""
+    from s1 import ref as R
+
+    return R.mix(
+        h.reshape(h.shape[0], R.HC_DIM),
+        W[prefix + "hc_norm.weight"],
+        W[prefix + "input_mix_weight_down.weight"],
+        W[prefix + "input_mix_weight_up.weight"],
+        W[prefix + "block_inject_weight.weight"] if inject else None,
+    )
+
+
+def _site_prefix(bench, site):
+    side = "attn" if site == "a" else "mlp"
+    return f"model.layers.{bench.layer}.{side}_hyper_connection."
+
+
+def _accept(what, got, want, pre, rep, lines):
+    """A bf16 output ``got`` against SGLang's ``want`` (``rep``: B2's comparison of
+    the two) and the envelope ``pre`` of SGLang's inputs: see the section comment."""
+    from s1 import ref as R
+
+    ok_k, msg_k = R.check_bf16(f"{what}: ours", got, pre)
+    ok_s, msg_s = R.check_bf16(f"{what}: SGLang's", want, pre)
+    lines += [str(rep), "    " + msg_k, "    " + msg_s]
+    text = "\n".join(lines[-3:])
+    assert rep.stale == 0, text
+    assert ok_s, "the envelope does not hold SGLang's own output\n" + text
+    assert ok_k, text
+    assert rep.bad <= STEP_RATE * rep.total, text
+
+
+def _accept_ssq(what, part, got_h, want_h, expect, rep, lines):
+    """The sum-of-squares partials ``part`` [S, 4, 160] beside the streams ``got_h``
+    the launch published: they are the fp32 sums of squares of those 16 values
+    (rel 1e-6), and differ from SGLang's (B2's ``expect``: rel 1e-5 of the row
+    maximum) only where a value of ours is not SGLang's bits."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    S = got_h.shape[0]
+    tiles = (S, 4, LY.NPART, 16)
+    own = (got_h.double().reshape(tiles) ** 2).sum(-1)
+    rel = ((part.double().reshape(own.shape) - own).abs() / own.clamp_min(1e-30)).max()
+    want = expect.value.double().reshape(own.shape)
+    scale = want.abs().reshape(S, -1).amax(1).reshape(S, 1, 1)
+    off = (part.double().reshape(own.shape) - want).abs() > expect.tol * scale
+    differs = (got_h.reshape(tiles) != want_h.reshape(tiles)).any(-1)
+    lines.append(
+        f"{rep}\n    {what}: max rel error against the published streams "
+        f"{rel.item():.2e}; {int(off.sum())} partials off SGLang's, "
+        f"{int((off & ~differs).sum())} of them over streams with SGLang's bits"
+    )
+    assert rep.stale == 0, lines[-1]
+    assert rel.item() <= 1e-6, lines[-1]
+    assert not bool((off & ~differs).any()), lines[-1]
+
+
+def _accept_site(bench, site, h_in, got, reps, lines):
+    """One site's outputs ``got`` {mixx, h, ssq} against SGLang's trace."""
+    from s1 import ref as R
+
+    t = bench.t[site]
+    ref = _oracle_ref(bench.W, _site_prefix(bench, site), h_in)
+    comb = R.combine(h_in.reshape(h_in.shape[0], R.HC_DIM), t["y"], ref.gate)
+    mixx, hname, sname = SITE_OUT[site]
+    tag = f"L{bench.layer}.{site} {bench.step.kind} #{bench.step.index}"
+    ok, msg = R.check_bf16(f"{tag} hn: SGLang's", t["hn"], ref.hn_pre)
+    assert ok, "the envelope does not hold SGLang's own normed streams: " + msg
+    _accept(f"{tag} mixx", got[mixx], t["x"], ref.x_pre, reps[mixx], lines)
+    _accept(f"{tag} {hname}", got[hname], t["h"], comb.pre, reps[hname], lines)
+    _accept_ssq(
+        f"{tag} {sname}", got[sname], got[hname], t["h"], bench.regions[sname],
+        reps[sname], lines,
+    )  # fmt: skip
+    return ref
+
+
+def _oracle_site(bench, site, src_kind, lines):
+    """Launch one site of the bench's layer eagerly (the m site with the global
+    ``h_out`` copy) and accept it against SGLang's trace, private regions included."""
+    from s1 import host as H
+    from s1 import kernels as K
+
+    host = bench.host
+    bench.y_buf.copy_(bench.t[site]["y"].float())
+    if site == "a":
+        bench.publish(*A_IN[src_kind])
+        bench.run(K.build_site(bench.key, "a", src_kind))
+    else:
+        bench.publish("h1", "h1ssq")
+        bench.run(K.build_site(bench.key, "m", out_global=True))
+    assert host.error_words() == [0, 0, 0]
+    got = {n: bench.read(n)[0] for n in SITE_OUT[site]}
+    reps = {n: bench.compare(n) for n in SITE_OUT[site]}
+    ref = _accept_site(bench, site, _site_in(bench, site, src_kind), got, reps, lines)
+    # the site's private regions: rstd, the branch partials, the inject partials, the gate
+    ok, msgs = H.check_mix(H.read_site(host, 0, site), ref)
+    lines += ["    " + m for m in msgs]
+    assert ok, "\n".join(msgs)
+    if site == "m":
+        h2, ssq = got["h2"], got["h2ssq"]
+        assert torch.equal(host.h_out.reshape(-1), h2.reshape(-1)), "h_out != h2"
+        assert torch.equal(bench.hout_ssq.reshape(-1), ssq.reshape(-1)), "G_HOUT_SSQ"
+    host.next_step()
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("kind,layer,src_kind", ORACLE_SITES, ids=lambda v: str(v))
+def test_oracle_sites(name, kind, layer, src_kind):
+    """Both HC sites of a recorded layer against SGLang's forward: mixx, the streams
+    after the combine and their partials (and the global ``h_out`` copy)."""
+    from qwen38_gfx1250.conftest import load_fixture
+
+    fx = load_fixture(name)
+    lines = []
+    for index in range(2):
+        bench = _oracle_bench(fx.step(kind, index), layer)
+        _oracle_site(bench, "a", src_kind, lines)
+        _oracle_site(bench, "m", src_kind, lines)
+    print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize(
+    "kind,layer", [("verify", 3), ("draft_extend", 0), ("draft_decode", 0)]
+)
+def test_oracle_final_mixer(name, kind, layer):
+    """The model-level mixer (the target's after layer 3 of the tiny model, the MTP
+    draft's) on SGLang's final streams against SGLang's x: the mailbox and the
+    global buffer the logits processor reads."""
+    from qwen38_gfx1250 import reference as REF
+    from qwen38_gfx1250.conftest import load_fixture
+    from qwen38_gfx1250.mailbox_host import _ssq_partials, compare
+    from s1 import host as H
+    from s1 import kernels as K
+
+    fx = load_fixture(name)
+    lines = []
+    for index in range(2):
+        step = fx.step(kind, index)
+        bench = _oracle_bench(step, layer)
+        host = bench.host
+        h = step.trace["h"]  # the streams after the last layer
+        host.h_in.copy_(h)
+        bench.hin_ssq.copy_(_ssq_partials(h))
+        bench.run(K.build_site(bench.key, "final"))
+        assert host.error_words() == [0, 0, 0]
+        row = len(bench.key.layers) + 1
+        got = H.read_site(host, row, "a", inject=False)
+        want = step.trace["final"]["x"]
+        ref = _oracle_ref(bench.W, "model.hyper_connection_mixer.", h, inject=False)
+        what = f"final x ({kind} #{index})"
+        rep = compare(got["x"], REF.Expect(want, "ulp", REF.ULP), None, what)
+        _accept(what, got["x"], want, ref.x_pre, rep, lines)
+        ok, msgs = H.check_mix(got, ref, inject=False)
+        assert ok, "\n".join(msgs)
+        assert torch.equal(bench.x_buf, got["x"]), "the global x buffer != mixx"
+    print("\n".join(lines))
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("site", ["a", "m"])
+def test_oracle_graph_replay(name, site):
+    """A site of a GDN layer under CUDA graph replay on four recorded steps (new
+    data at the same addresses, the step moving on): accepted against SGLang's
+    trace every time."""
+    from qwen38_gfx1250.conftest import load_fixture
+    from qwen38_gfx1250.mailbox_host import decode
+    from s1 import kernels as K
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    fx = load_fixture(name)
+    steps = fx.steps("verify")
+    bench = _oracle_bench(steps[0], 0)
+    host = bench.host
+    ins, outs = ((), SITE_OUT["a"]) if site == "a" else (("h1", "h1ssq"), SITE_OUT["m"])
+    launch = K.build_site(bench.key, site, "global")
+    bench.y_buf.copy_(bench.t[site]["y"].float())
+    bench.publish(*ins)
+    bench.run(launch)
+    host.next_step()
+    step0 = host.step
+    graph, copies = bench.capture(launch, inputs=ins, outputs=outs)
+    lines = []
+    for i, step in enumerate(steps[:4]):
+        bench.switch(step)
+        bench.y_buf.copy_(bench.t[site]["y"].float())
+        graph.replay()
+        torch.cuda.synchronize()
+        assert host.error_words() == [0, 0, 0]
+        tag = LY.launch_tag(step0 + i, 0)
+        got = {n: decode(n, copies[n], tag, bench.regions[n])[0] for n in outs}
+        reps = {n: bench.compare_copy(n, copies[n], step0 + i) for n in outs}
+        _accept_site(bench, site, _site_in(bench, site), got, reps, lines)
+    print("\n".join(lines))
+
+
+# ---------------------------------------------------------------- the chain, and its latency
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+def test_chain(S):
+    """mixer "a" -> block + combine -> mixer "m" in one launch: the second mixer reads
+    the streams and partials the combine published (no host in between)."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    wa, wm = R.random_site(51), R.random_site(52)
+    host = H.MixHost(S, {"a": wa, "m": wm}, "global", stamps=True)
+    launch = K.build_chain(S)
+    h, y, _ = host.streams(53)
+    host.y.copy_(y.float())
+    ssq = host.publish_streams(h, None, "a")
+    host.run(launch)
+    assert host.error_words() == [0, 0, 0]
+    ra = _ref_cpu(h, wa, ssq)
+    ok, lines = H.check_mix({k: v.cpu() for k, v in host.read_mix("a").items()}, ra)
+    assert ok, "\n".join(lines)
+    h1 = host.read(K.LAYER, "h1").view(S, R.HC_DIM)
+    good, msg = R.check_bf16("h1", h1.cpu(), R.combine(h.cpu(), y.cpu(), ra.gate).pre)
+    assert good, msg
+    # mixer "m" against the reference on the streams the kernel itself produced
+    ssq1 = host.read(K.LAYER, "h1ssq").view(S, 4, 160)
+    rm = _ref_cpu(h1, wm, ssq1)
+    ok, lines = H.check_mix({k: v.cpu() for k, v in host.read_mix("m").items()}, rm)
+    print("\n".join(lines))
+    assert ok, "\n".join(lines)
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", WIDTHS)
+def test_site_latency(S):
+    """The latency of mixer "m" inside CUDA graph replays of the chain, weights cold
+    (every replay another copy): us from the last store of the streams to the last
+    store of mixx, with the breakdown of ``s1/bench.py``. Budget: 3 us at S = 4
+    (reported; the assertion only guards against a stalled chain)."""
+    from s1 import bench
+
+    out = bench.measure(S, replays=24, copies=12, base_m=128, delay_ticks=300)
+    print("LATENCY " + bench.fmt(out))
+    assert 0 < out["m.x"] < 20.0, out

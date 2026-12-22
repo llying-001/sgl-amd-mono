@@ -8,6 +8,13 @@ must match SGLang's AITER MoE weight sizes."""
 import pytest
 import torch
 
+from sgl_amd_mono.common.arch import GFX1250
+
+if GFX1250:
+    # gfx950's layouts (their module asserts wave64): a gfx1250 process runs
+    # test_qwen38_flash_next_gfx1250.py instead
+    pytest.skip("the gfx950 layouts; gfx1250 has its own module", allow_module_level=True)  # fmt: skip
+
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx950 import packing
 from sgl_amd_mono.qwen38_flash_next.gfx950.config import HIDDEN, MOE_INTER, N_EXPERTS

@@ -24,6 +24,13 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels.guards import covered_capture_sizes
 
 import sgl_amd_mono
+from sgl_amd_mono.common.arch import GFX1250
+
+if GFX1250:
+    # gfx950's launches (their layout asserts wave64): a gfx1250 process runs
+    # test_qwen38_flash_next_gfx1250.py instead
+    pytest.skip("the gfx950 host code; gfx1250 has its own module", allow_module_level=True)  # fmt: skip
+
 from sgl_amd_mono.common.plan import key_tuple
 from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import (
