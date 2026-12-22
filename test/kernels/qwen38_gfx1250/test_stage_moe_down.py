@@ -27,6 +27,7 @@ from sgl_amd_mono.common.arch import GFX1250  # noqa: E402
 pytestmark = pytest.mark.skipif(not GFX1250, reason="gfx1250 kernels")
 if GFX1250:
     from s5 import checks, fixture, reference, shim, timing  # noqa: E402
+
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import (  # noqa: E402
         moe_down as md,
     )

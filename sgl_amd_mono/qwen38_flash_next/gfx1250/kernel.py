@@ -41,14 +41,21 @@ from . import layout as LY
 from .base import make_ctx
 from .config import MonoBuild
 from .stages.gdn_core import stage_core, units_per_cta
-from .stages.mix import MixPlace, down_tiles, mix_ahead, mix_geom, stage_mix
+from .stages.mix import (
+    UP_TASKS,
+    MixPlace,
+    down_tasks,
+    down_tiles,
+    mix_ahead,
+    stage_mix,
+)
 from .stages.moe_down import stage_down
 from .stages.moe_gu import stage_gate_up
 from .stages.moe_route import stage_router
 from .stages.mtp import stage_mtp_fusion
 from .stages.ple import stage_ple_apply, stage_ple_proj
 from .stages.prelude import stage_prelude
-from .stages.proj import stage_in_proj, stage_out_proj, stage_qsa_proj
+from .stages.proj import out_proj_base, stage_in_proj, stage_out_proj, stage_qsa_proj
 from .stages.qsa_attn import stage_qsa_attn, stage_qsa_merge
 from .stages.qsa_index import (
     stage_qsa_capture_mtp,
@@ -101,10 +108,14 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     its select tasks."""
     out_die = LY.OUT_RG // LY.DIES  # out_proj tiles a die
     idle = LY.DIE_CTAS - out_die
-    out = idle if kind == "gdn" else 0
+    out = out_proj_base(kind)
     tiles = down_tiles(S, idle)
     past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
-    mix = mix_geom(S)  # the attention site's tasks: down from slot 0 on, up behind them
+    late = (
+        down_tasks(),
+        UP_TASKS,
+        1,
+    )  # the attention mixer's up tasks, behind its down tasks
     place = LaunchPlace(
         mix_a=MixPlace(0),
         mix_m=MixPlace(past, out, tiles) if tiles else MixPlace(0),
@@ -114,7 +125,7 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
         out=out,
         router=0,
         prep=PrepPlace(idx_base=224, qkv_base=104) if S <= 4 else PREP_PLACE,
-        ip_late=(0, ((mix.D, mix.U, 1),)),
+        ip_late=(0, (late,)),
     )
     own = [o for o in over if o[0] not in MEASURES and (len(o) == 2 or o[0] == kind)]
     return place._replace(**{o[-2]: o[-1] for o in own})

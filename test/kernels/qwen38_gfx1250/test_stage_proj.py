@@ -182,7 +182,7 @@ def build_out_proj(
     combine is package S1's ``combine_rows``."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import build_stage_kernel
 
-    base = P.out_proj_base(kind, S // L) if base is None else base
+    base = P.out_proj_base(kind) if base is None else base
     parts = P.out_proj_pieces(S, ks, sk, relay)
     combine = None
     if s1:
@@ -456,7 +456,7 @@ def test_qsa_proj_tile_map_covers_every_tile_once(index):
 
 @pytest.mark.parametrize("R_", [1, 2])
 def test_out_proj_tiles_avoid_the_gdn_core_and_use_both_dies(R_):
-    base = P.out_proj_base("gdn", R_)
+    base = P.out_proj_base("gdn")
     ctas = [P.out_proj_cta(rg, base) for rg in range(LY.OUT_RG)]
     assert len(set(ctas)) == LY.OUT_RG
     assert sum(LY.die_of(b) for b in ctas) == LY.OUT_RG // 2

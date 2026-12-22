@@ -145,6 +145,7 @@ RSTD_PAIR = HC_LOWRANK // 2  # first rstd pair of a row in ``mixd`` slot 9
 B_AHEAD = 6  # WMMA B operands read from LDS ahead of their WMMA (8 VGPRs each)
 HN_CHUNK = 10  # H quads a thread polls and norms a round (S <= 8: all of them)
 TT_CHUNK = 5  # values (two loads each) a thread sums a poll round (S <= 8: all of them)
+UP_TASKS = -(-UP_GROUPS // WAVES)  # up tasks of a site: 16 wave tasks each
 LINE = 128  # bytes of an L2 line
 # cache policy of ``mix_ahead``'s prefetches: TH = 1, SCOPE = device. With TH = 0 a prefetch
 # is speculative and dropped when the CTA's TLB does not hold the page (ISA manual, 4.1.6),
@@ -195,7 +196,7 @@ def mix_geom(S: int, inject: bool = True, tiles: int = 1) -> SimpleNamespace:
     g.TILES = DOWN_TILES + (1 if inject else 0)
     g.PER = tiles
     g.D = down_tasks(inject, tiles)  # down tasks: (rg // PER) * KS + branch
-    g.U = -(-UP_GROUPS // WAVES)  # up tasks: 16 wave tasks each
+    g.U = UP_TASKS
     g.TASKS = g.D + g.U
     # LDS (words): the accumulator exchange slots [ct] (below W0), then the work area
     assert tiles in (1, 2) and tiles * g.NCT <= LY.RED_SLOTS

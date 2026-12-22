@@ -372,13 +372,11 @@ def qsa_proj_tiles(
     return out
 
 
-def out_proj_base(kind: str, R: int) -> int:
-    """Default ``"spread"`` base of out_proj / o_proj: past the die slots the GDN
-    core's 48 R units take when it is placed at base 0 on both dies (R <= 2: the 160
-    tiles then run on CTAs the core leaves idle)."""
-    return (
-        min(IP_HV_DIE * R, LY.DIE_CTAS - LY.OUT_RG // LY.DIES) if kind == "gdn" else 0
-    )
+def out_proj_base(kind: str) -> int:
+    """Default ``"spread"`` base of out_proj / o_proj. GDN: the top slots of the dies, past
+    those the core's 48 R units take when it is placed at base 0 on both dies, where a die
+    has room for both."""
+    return LY.DIE_CTAS - LY.OUT_RG // LY.DIES if kind == "gdn" else 0
 
 
 def _out_tile(task, mode):
@@ -1239,7 +1237,7 @@ def stage_out_proj(
     ``src``: the layer's residual-stream source (``base.h_words``). ``kind``: "gdn" /
     "qsa" (who produced ``og`` and its ``og_amax`` partials: ``OG_PARTS``). Row tile
     rg (0 .. 159) runs on CTA ``out_proj_cta(rg, base, mode)`` (default base
-    ``out_proj_base(kind, R)``); the other CTAs skip the stage. ``sk``: the K parts
+    ``out_proj_base(kind)``); the other CTAs skip the stage. ``sk``: the K parts
     summed apart (default: aiter's, ``aiter_sk``); ``ks``: the waves that hold a tile
     (a multiple of ``sk``, 48 / ks chunks each; default ``sk``: a wave a part, no
     relay; ``relay`` as ``_kparts``). They chain and leave their accumulators in the
@@ -1253,7 +1251,7 @@ def stage_out_proj(
     sk = aiter_sk("out_proj", c.S) if sk is None else sk
     ks = sk if ks is None else ks
     assert ks in (4, 8, 12) and ks % sk == 0, (ks, sk)  # 12, 8, 4 staging waves
-    base = out_proj_base(kind, c.R) if base is None else base
+    base = out_proj_base(kind) if base is None else base
     npiece = out_proj_pieces(c.S, ks, sk, relay)[1]
     _out_proj(
         c, layer, src, OG_PARTS[kind], base, mode, hc, ks, sk, npiece, relay, combine

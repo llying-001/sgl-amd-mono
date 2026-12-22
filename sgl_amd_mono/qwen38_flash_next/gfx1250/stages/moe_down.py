@@ -138,9 +138,7 @@ DP_TILE = 8  # pairs of a (tile, row, rank): the 16 channels of a combine tile, 
 MID_U = (MID_CODE + MID_SCALE) // 2  # two-pair loads a record
 P_DN, P_DN_S, G_HOUT_SSQ = LY.P_DN, LY.P_DN_S, LY.G_HOUT_SSQ
 MIX_KSPLIT = LY.MIX_KSPLIT
-GATE_SLOT = (
-    MIX_KSPLIT - 1
-)  # the ``m.injp`` slot that carries the combine gate [S][4]
+GATE_SLOT = MIX_KSPLIT - 1  # the ``m.injp`` slot that carries the combine gate [S][4]
 NPART = LY.NPART
 assert NPART == NRG and NPAIR == TOPK + 1
 TL0 = 8  # this stage's timeline marks: TL0 .. TL0 + 5
