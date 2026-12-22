@@ -84,6 +84,9 @@ ISA = "gfx1250" if GFX1250 else "gfx950"
 #   to 32, the MoE stages' LDS holds 16); SGLang's kernels serve larger steps;
 # * the Quark MXFP4 checkpoint only (no native block-FP8 launches);
 # * BF16 GDN SSM states only (--mamba-ssm-dtype bfloat16);
+# * K / V caches in bf16 or FP8 E4M3 (--kv-cache-dtype fp8_e4m3, the target's and the
+#   draft's each on its own: a launch is built for the live pool's dtype); the QSA
+#   index keys stay bf16;
 # * an 8-slot QSA index-key ring (SGLang's size for 4 verify rows), checked against
 #   the live pool at a batch size's first step (``gfx1250/runner.py``);
 # * SGLang's QSA MTP index sharing stays on: the draft extend launch publishes the
@@ -96,6 +99,8 @@ TP = 1
 WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
 # the kernel's GDN SSM state dtypes (``<isa>/config.MonoBuild.ssm_bf16``)
 SSM_DTYPES = (torch.bfloat16,) if GFX1250 else (torch.float32, torch.bfloat16)
+# --kv-cache-dtype values besides bf16 whose K / V cache the launches read and write
+KV_FP8 = frozenset({"fp8_e4m3"}) if GFX1250 else frozenset()
 
 
 def isa_module(name: str):
@@ -139,6 +144,7 @@ SGLANG_READS = {
         "enable_w4a4_mxfp4_megamoe",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
+        "speculative_draft_kv_cache_dtype",
         "enable_hisparse",
         "context_length",
     ),
@@ -583,8 +589,13 @@ SPEC = _FlashNextMonoSpec(
             "enable_w4a4_mxfp4_megamoe": frozenset({False}),
             # the launches record no expert distribution
             "expert_distribution_recorder_mode": frozenset({None}),
-            # the launches write bf16 K / V
-            "kv_cache_dtype": frozenset({"auto", "bfloat16"}),
+            # the launches write bf16 K / V (gfx1250: or FP8 E4M3, as SGLang casts it);
+            # the draft's own cache follows the target's unless its flag names a dtype
+            "kv_cache_dtype": frozenset({"auto", "bfloat16"}) | KV_FP8,
+            "speculative_draft_kv_cache_dtype": frozenset(
+                {None, "auto", "bf16", "bfloat16"}
+            )
+            | KV_FP8,
             # HiSparse maps the logical KV slots to device rows; the launches
             # write raw slots
             "enable_hisparse": frozenset({False}),

@@ -561,6 +561,9 @@ def test_the_requirements_are_declared_sglang_reads():
     assert args["speculative_algorithm"] == {"EAGLE"}
     assert args["speculative_num_draft_tokens"] == {q38.TOKENS}
     assert args["enable_linear_replayssm_spec"] == {False}
+    # the gfx950 launches write bf16 K / V, the target's and the draft's
+    assert args["kv_cache_dtype"] == {"auto", "bfloat16"}
+    assert args["speculative_draft_kv_cache_dtype"] == {None, "auto", "bf16", "bfloat16"}  # fmt: skip
 
 
 class _Lm:

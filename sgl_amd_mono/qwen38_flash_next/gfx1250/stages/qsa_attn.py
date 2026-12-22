@@ -36,6 +36,10 @@ o (fp32 pairs, 8 B a (head, dim) and chunk):
   in the block chunks and attended here, if its block (the only one that can hold such
   tokens, ``pos0 // 4``) is in the row's selection.
 
+* An FP8 K / V cache (``key.kv_fp8``): a row is read as its E4M3 bytes (half the loads for K,
+  ``global_load_tr8_b64`` for V) and converted to bf16 in registers, exactly, as SGLang converts
+  it before its dot products; the arithmetic is the same.
+
 Numerics: not bitwise SGLang's. Scores are WMMA sums of exact bf16 products (fp32, another
 order than Triton's dot); p is rounded to bf16 as in SGLang, relative to the chunk's max
 (SGLang: the tile's running max inside a split); both sides therefore differ from the
@@ -78,6 +82,7 @@ from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources
 from sgl_amd_mono.common.sync import _spin
 
 from .. import layout as LY
+from ..base import fp8_bf16x8
 
 SOURCES = kernel_sources(__name__)
 
@@ -251,9 +256,56 @@ def _tr16(addr):
     )
 
 
-def _kv_row(c, layer, slot, loc, kvh_off):
-    """64-bit address of a KV row (pool slot ``loc``, Int32) + ``kvh_off`` bytes (Int32)."""
-    return c.ptr(layer, slot) + fx.Int64(loc) * (KVH * HD * 2) + fx.Int64(kvh_off)
+def _tr8(addr):
+    """``global_load_tr8_b64`` at the per-lane address ``addr``: the lane's 8 B (8 FP8 codes of
+    a row) land transposed -> 8 codes as two words. Its groups are not ``_tr16``'s: the 8 lanes
+    that exchange are {b .. b + 3, b + 8 .. b + 11}. ``_tr_place`` gives the addresses for which
+    lane (n, h) holds column n of rows 8 h .. 8 h + 7, as with ``_tr16``."""
+    p = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), fx.Int64(addr).ir_value())
+    return fx.Vector(rocdl_raw.global_load_tr_b64(T.vec(2, T.i32), p), (2,), fx.Int32)
+
+
+def _tr_place(c, fp8):
+    """(row, first column / 8) of a 16 x 16 tile that this lane loads for ``_tr8`` (``fp8``) or
+    ``_tr16``, so that lane (n, h) gets column n of rows 8 h .. 8 h + 7."""
+    if fp8:
+        return 8 * c.h + (c.m // 8) * 4 + c.m % 4, (c.m // 4) % 2
+    return 8 * c.h + c.lane % 8, c.m // 8
+
+
+def _kv_row(c, layer, slot, loc, off):
+    """64-bit address of a KV row (pool slot ``loc``, Int32) + ``off`` bytes (Int32)."""
+    row = KVH * HD * LY.kv_bytes(c.key)
+    return c.ptr(layer, slot) + fx.Int64(loc) * row + fx.Int64(off)
+
+
+def _kv_quad(w):
+    """4 FP8 codes (a word) as 2 bf16 pair words, exact."""
+    return fp8_bf16x8(w, 0).bitcast(fx.Int32)
+
+
+def _load_k16(c, krow, n):
+    """The lane's 16 elements 32 i .. of the KV row address ``krow``, i < n, issued (``_k16``
+    makes the operand once they are needed): one 16 B load each from FP8, two from bf16."""
+    per = LY.kv_bytes(c.key)
+    kw = [
+        fx.Vector(global_load(krow + fx.Int64(32 * per * (i // per) + 16 * (i % per)), 4))
+        for i in range(per * n)
+    ]  # fmt: skip
+    return [kw[per * i : per * i + per] for i in range(n)]
+
+
+def _k16(got):
+    """One operand of ``_load_k16`` as 16 bf16 (FP8 codes: converted, exact)."""
+    if len(got) == 2:
+        return _cat(*got).bitcast(fx.BFloat16)
+    w = got[0]
+    return _cat(fp8_bf16x8(w[0], w[1]), fp8_bf16x8(w[2], w[3]))
+
+
+def _v8(got):
+    """8 bf16 of a V load of ``_merge_v`` (FP8 codes: converted, exact)."""
+    return fp8_bf16x8(got[0], got[1]) if len(got) == 2 else got
 
 
 def _row_scalars(c, t):
@@ -459,6 +511,7 @@ def _attn_scores(c, layer, rw, ck, ent):
     wave, m, h = c.wave, c.m, c.h
     t, req, pos0 = rw.t, rw.req, rw.pos0
     kvh, tile = wave // 4, wave % 4
+    nb = LY.kv_bytes(c.key)
     acc = fx.Vector.filled(8, 0.0, fx.Float32)
     bits = fx.Int32(0)
     if wave < 8:
@@ -493,16 +546,13 @@ def _attn_scores(c, layer, rw, ck, ent):
             valid = (slot < nsel) & (blk * 4 + m % 4 < pos0)
             locv = valid.select(loc + m % 4, fx.Int32(0))
         bits = fx.Int32(rocdl.ballot(T.i32, valid))
-        krow = _kv_row(c, layer, LY.P_KBUF, locv, kvh * (HD * 2) + 32 * h)
-        # K step s: the lane's dims 32 s + 16 h .. + 15 of its token, two 16 B loads
-        kw = [
-            fx.Vector(global_load(krow + fx.Int64(64 * (i // 2) + 16 * (i % 2)), 4))
-            for i in range(2 * (HD // 32))
-        ]
+        krow = _kv_row(c, layer, LY.P_KBUF, locv, kvh * (HD * nb) + 16 * nb * h)
+        # K step s: the lane's dims 32 s + 16 h .. + 15 of its token
+        kw = _load_k16(c, krow, HD // 32)
         # rows 12..15 of the tile repeat row 11 (unused)
         qrow = kvh * HPK + fx.min(m, HPK - 1)
         for s in range_constexpr(HD // 32):
-            a = _cat(kw[2 * s], kw[2 * s + 1]).bitcast(fx.BFloat16)
+            a = _k16(kw[s])
             b = _lds16(c, A_Q + qrow * QS + 16 * s + 8 * h)
             acc = wmma_bf16(a, b, acc)
         mx = fx.Float32(NEG)
@@ -591,6 +641,7 @@ def _merge_pre(c, layer, rw, pk, lm, own_q):
     L = c.L
     t, req, pos0, tok_of, exbits = rw.t, rw.req, rw.pos0, rw.tok_of, rw.exbits
     kvh, dt = pk // DTILES, pk % DTILES
+    fp8, nb = c.key.kv_fp8, LY.kv_bytes(c.key)
     kvnew = c.mb(layer, "kvnew")
     rtt = rsrc(c.gptr(LY.G_RTT) + fx.Int64(req) * (c.key.rtt_stride * 4))
     if const_expr(own_q):
@@ -626,9 +677,8 @@ def _merge_pre(c, layer, rw, pk, lm, own_q):
         bo.buffer_load(rtt, exists.select(qi, fx.Int32(0)), vec_width=1, dtype=T.i32)
     )
     ploc = (exists & (qi < pos0)).select(ploc, fx.Int32(0))
-    kc = fx.Vector(
-        global_load(_kv_row(c, layer, LY.P_KBUF, ploc, kvh * (HD * 2) + e2 * 8), 2)
-    )
+    krow = _kv_row(c, layer, LY.P_KBUF, ploc, kvh * (HD * nb) + e2 * (4 * nb))
+    kc = _kv_quad(global_load(krow, 1)) if fp8 else fx.Vector(global_load(krow, 2))
     k0 = exists.select(inb.select(kn[0], kc[0]), fx.Int32(0))
     k1 = exists.select(inb.select(kn[1], kc[1]), fx.Int32(0))
     fx.ptr_store(
@@ -651,7 +701,12 @@ def _merge_pre(c, layer, rw, pk, lm, own_q):
         bo.buffer_load(rtt, vex.select(vq, fx.Int32(0)), vec_width=1, dtype=T.i32)
     )
     vloc = (vex & (vq < pos0)).select(vloc, fx.Int32(0))
-    vc = fx.Int32(global_load(_kv_row(c, layer, LY.P_VBUF, vloc, vword * 4), 1))
+    if const_expr(fp8):
+        vrow = _kv_row(c, layer, LY.P_VBUF, vloc, (vword // 2) * 4)
+        two = _kv_quad(global_load(vrow, 1))
+        vc = (vword % 2 == 0).select(two[0], two[1])
+    else:
+        vc = fx.Int32(global_load(_kv_row(c, layer, LY.P_VBUF, vloc, vword * 4), 1))
     vw = vex.select(vinb.select(vn, vc), fx.Int32(0))
     vw = (vd % 2 == 0).select(vw, vw >> 16)
     if tid < NLOC * 16:
@@ -709,16 +764,18 @@ def _merge_tokens(c, layer, rw, lm, ent):
 
 def _merge_v(c, layer, pk, lm):
     """V^T of the wave's 128 tokens x the task's 16 dims, issued: 8 transposed 16 x 16 tiles,
-    the lane at token row 8 h + lane % 8 of the tile, dims 8 (m // 8) .. (the tokens' KV slots
-    from the wave's LDS scratch, ``_merge_tokens``)."""
+    the lane at the token row and dims of ``_tr_place`` (the tokens' KV slots from the wave's
+    LDS scratch, ``_merge_tokens``)."""
     kvh, dt = pk // DTILES, pk % DTILES
     wl = c.M.W0 + lm.WL + c.wave * 128
-    trow = 8 * c.h + c.lane % 8
-    vcol = kvh * (HD * 2) + (dt * 16 + 8 * (c.m // 8)) * 2
+    trow, half = _tr_place(c, c.key.kv_fp8)
+    nb = LY.kv_bytes(c.key)
+    vcol = kvh * (HD * nb) + (dt * 16 + 8 * half) * nb
+    load = _tr8 if c.key.kv_fp8 else _tr16
     vt = []
     for kt in range(8):
         tl = fx.ptr_load(c.xi + (wl + kt * 16 + trow))
-        vt.append(_tr16(_kv_row(c, layer, LY.P_VBUF, tl, vcol)))
+        vt.append(load(_kv_row(c, layer, LY.P_VBUF, tl, vcol)))
     return vt
 
 
@@ -861,7 +918,7 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
     for cc in range_constexpr(2):
         d = fx.Vector.filled(8, 0.0, fx.Float32)
         for kk in range_constexpr(2 * cc, 2 * cc + 2):
-            d = wmma_bf16(pa[kk], _cat(vt[2 * kk], vt[2 * kk + 1]), d)
+            d = wmma_bf16(pa[kk], _cat(_v8(vt[2 * kk]), _v8(vt[2 * kk + 1])), d)
         mv = _ld8(xs + (W0 + lm.ML + (2 * wave + cc) * 32 + 8 * h))
         # a chunk with no attended token published no P: its (stale) words are not used
         used = mv[0] > NEG_HALF

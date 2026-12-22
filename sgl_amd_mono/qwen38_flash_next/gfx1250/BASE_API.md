@@ -248,7 +248,7 @@ All end with `c.barrier()`.
 | `stage_mx8(c, src, n_elems, act_off, stride, sc_off, row_elems=None, elem0=0, batch=8)` | MXFP8 codes rows and E8M0 scales `[n_elems / 128][32 rows]` dwords at `sc_off` (byte j = block `4 kc + j`): aiter's MoE rule (RoundUp exponent, RNE codes) |
 
 Pieces: `fp8_scale(amax) -> (scale, inv)`, `fp8_quant4([4 f32], inv, clamp=True) -> dword` (`clamp=False`
-only where every |v| is at most the amax the scale was made from), `clamp448`, `fp8_pack4`,
+only where every |v| is at most the amax the scale was made from), `clamp448`, `fp8_pack4`, `fp8_bf16x8(lo, hi)` (8 codes -> bf16, exact),
 `bf16_mag(word)` / `mag_f32(mag)` (max |x| of a pair as an integer), `mx8_scale(amax) -> (e8m0, 2^(127 - e))`,
 `mx8_quant_block(16 pair words) -> (e8m0, [8 dwords])`.
 

@@ -93,6 +93,7 @@ __all__ = [
     "combine_rows",
     "emit_bf_rows",
     "emit_f32_rows",
+    "fp8_bf16x8",
     "fp8_pack4",
     "fp8_quant4",
     "fp8_scale",
@@ -1009,6 +1010,16 @@ def fp8_pack4(a, b, cc, d):
     """Four f32 in [-448, 448] -> one dword of four E4M3 bytes (a in bits 7:0), RNE."""
     lo = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, a, b, fx.Int32(0), False))
     return fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, cc, d, lo, True))
+
+
+def fp8_bf16x8(lo, hi):
+    """The eight E4M3 codes of two dwords (bytes in element order) as bf16 [8], exact: one
+    ``v_cvt_scale_pk8_bf16_fp8`` with the scale 2^0 (E8M0 127 in every byte it may select)."""
+    codes = fx.Vector.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32)
+    one = as_ir_value(fx.Int32(0x7F7F7F7F))
+    return fx.Vector(
+        rocdl.cvt_scale_pk8_bf16_fp8(T.vec(8, T.bf16), as_ir_value(codes), one, 0)
+    )
 
 
 def bf16_mag(w):

@@ -393,6 +393,11 @@ def cnew_slots(L):
     return L // 4 + 2
 
 
+def kv_bytes(key) -> int:
+    """Bytes an element of SGLang's K / V cache (``MonoBuild.kv_fp8``: E4M3, else bf16)."""
+    return 1 if key.kv_fp8 else 2
+
+
 # ---------------------------------------------------------------- pointer table
 # per-layer pointer table slots
 P_HCA_NORM, P_HCA_DOWN, P_HCA_UP, P_HCA_INJ = 0, 1, 2, 3

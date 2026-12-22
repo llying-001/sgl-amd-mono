@@ -28,7 +28,9 @@ of a batch size): an 8-slot QSA index-key ring (SGLang sizes it
 ``next_pow2(compress_ratio + verify rows - 1)``), BF16 GDN SSM states
 (``--mamba-ssm-dtype bfloat16``), and the per-draft-token verify scratch
 (``intermediate_ssm`` and the conv windows), which SGLang allocates under
-``--enable-amd-monokernel`` in place of its lossless (u, k, g) tuple ring.
+``--enable-amd-monokernel`` in place of its lossless (u, k, g) tuple ring. The K / V
+caches are bf16 or FP8 E4M3 (``--kv-cache-dtype``), the target's and the draft's each on
+its own: a launch is built for the dtype of the pool it is bound to.
 """
 
 from __future__ import annotations
@@ -104,6 +106,8 @@ EAGER_TABLES = 64
 # the index-key ring slots a request this kernel is built for (SGLang's size for a
 # 4-row verify), and the epoch buffer's int32 words (the guard block and spare)
 RING = 8
+# the K / V caches the kernels are built for (--kv-cache-dtype); the index keys stay bf16
+KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 EPOCH_WORDS = 64
 
 
@@ -286,18 +290,30 @@ def qsa_cache_reasons(kvp, layer_id: int) -> list[str]:
             f"is built for {RING} (--speculative-num-draft-tokens 4)"
         )
     for name, b in (("K", k_buf), ("V", v_buf)):  # 64-bit addressed (any pool size)
-        if b.dtype != torch.bfloat16 or not b.is_contiguous() or b.shape[-2:] != (2, 256):  # fmt: skip
+        if b.dtype not in KV_DTYPES or not b.is_contiguous() or b.shape[-2:] != (2, 256):  # fmt: skip
             reasons.append(
                 f"layer {layer_id}: the {name} cache is {b.dtype} "
-                f"{tuple(b.shape)}, the kernel writes contiguous bf16 [slots, 2, 256]"
+                f"{tuple(b.shape)}, the kernel writes contiguous bf16 or FP8 E4M3 "
+                "[slots, 2, 256]"
             )
+    if k_buf.dtype != v_buf.dtype:
+        reasons.append(f"layer {layer_id}: K is {k_buf.dtype}, V {v_buf.dtype}")
     for name, b in (("index-key ring", ring), ("compressed index keys", comp)):
-        if not b.is_contiguous() or b.numel() * b.element_size() >= 2**32:
+        if (
+            b.dtype != torch.bfloat16
+            or not b.is_contiguous()
+            or b.numel() * b.element_size() >= 2**32
+        ):
             reasons.append(
-                f"layer {layer_id}: the {name} must be contiguous and under 4 GiB "
+                f"layer {layer_id}: the {name} must be contiguous bf16 and under 4 GiB "
                 "(32-bit buffer offsets)"
             )
     return reasons
+
+
+def kv_is_fp8(kvp, layer_id: int) -> bool:
+    """Whether SGLang's K / V cache holds FP8 E4M3 (``MonoBuild.kv_fp8``)."""
+    return kvp.get_key_buffer(layer_id).dtype == torch.float8_e4m3fn
 
 
 class VerifyRunner(_Base):
@@ -415,10 +431,11 @@ class VerifyRunner(_Base):
                 f"the n-gram intermediate context must be int64 [>= {R}, >= {L}, 2] "
                 "(the verify scratch of speculative decoding)"
             )
-        ssm_dtypes = set()
+        ssm_dtypes, kv_dtypes = set(), set()
         for layer_id, kind in enumerate(self.kinds):
             if kind == "qsa":
                 reasons += qsa_cache_reasons(kvp, layer_id)
+                kv_dtypes.add(kvp.get_key_buffer(layer_id).dtype)
                 continue
             cache = gdn_cache(kvp, layer_id)
             conv, ssm = cache.conv[0], cache.temporal
@@ -491,6 +508,8 @@ class VerifyRunner(_Base):
                     )
         if len(ssm_dtypes) > 1:
             reasons.append(f"the GDN layers' SSM states differ in dtype: {ssm_dtypes}")
+        if len(kv_dtypes) > 1:
+            reasons.append(f"the QSA layers' K / V caches differ in dtype: {kv_dtypes}")
         return reasons
 
     def _tables_for(self, fb, pos, rtp, kvp, cos, R: int):
@@ -580,6 +599,7 @@ class VerifyRunner(_Base):
             ictx_row=ngram_ictx.stride(0),
             ssm_bf16=bool(ssm_bf16),
             ring=ring_width(kvp),
+            kv_fp8=kv_is_fp8(kvp, rp_layer),
         )
         return tables, meta
 
@@ -744,6 +764,7 @@ class DraftRunner(_Base):
             first_src="mtp",
             ring=ring_width(kvp),
             mtp_index_stride=mtp_index_stride,
+            kv_fp8=kv_is_fp8(kvp, self.layer_id),
         )
         return self._keep(key, (self._upload(rows), build))
 

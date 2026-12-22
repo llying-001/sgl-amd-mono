@@ -283,7 +283,8 @@ of a step grows with it. Stock is faster above 2 native FP8 requests and keeps i
 - monokernel concurrency: up to 8 for MXFP4 and 2 for block FP8
 - NEXTN with topk = 1, 3 draft steps, 4 draft tokens
 - TP = 1
-- bf16 KV cache; `triton` or `aiter` attention backend
+- bf16 KV cache (gfx1250: also `--kv-cache-dtype fp8_e4m3`, for the target and the draft each on its own);
+  `triton` or `aiter` attention backend
 - ReplaySSM disabled and full per-token GDN verify snapshots
   ([SGLang #54360](https://github.com/sgl-project/sglang/pull/54360))
 - contexts up to 294,848 tokens
