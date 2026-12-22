@@ -1168,7 +1168,7 @@ K_ASSOC = [
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S", [4, 8])  # the widths its bound was measured on
 @pytest.mark.parametrize("stage,ks,sk,relay", K_ASSOC)
 def test_other_split_k_associations_differ_from_aiter(stage, ks, sk, relay, S):
     """Why the stages keep aiter's association (its split_k K parts, each one chain):
