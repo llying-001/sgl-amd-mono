@@ -7,7 +7,12 @@ import torch
 
 from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import StageHost
-from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mix import GATE_SLOT, KS
+from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mix import (
+    GATE_SLOT,
+    KS,
+    TT_SLOT,
+    mix_geom,
+)
 
 from . import kernels as K
 from . import ref as R
@@ -140,7 +145,8 @@ class MixHost(StageHost):
 def read_site(host, row: int, hc: str, inject: bool = True, tag: int = None) -> dict:
     """The mailbox outputs of mixer site ``hc`` of pointer-table row ``row`` after a
     launch of ``host`` (a ``StageHost``; every tag checked against ``tag``, default
-    the host's current one): dict of the fp32 down partials [4, S, 320], rstd [S, 4],
+    the host's current one): dict of the fp32 down partials [4, S, 320] (where the down
+    side sums them, ``mix_geom.SUMS``: branches 0..2, and tt [S, 320] bf16), rstd [S, 4],
     x [S, 2560] bf16 and, with a combine, the inject partials of branches 0..2
     [3, S, 4] and the gate [S, 4]."""
     S = host.S
@@ -155,8 +161,19 @@ def read_site(host, row: int, hc: str, inject: bool = True, tag: int = None) -> 
         return words.view(torch.bfloat16 if name == "mixx" else torch.float32)
 
     # pair 4 (t 320 + i) + b: the partial of branch b of value (t, i)
-    part = read("mixd", KS * S * R.LOWRANK).view(S, R.LOWRANK, KS)
-    out = {"part": part.permute(2, 0, 1).contiguous()}
+    if mix_geom(S).SUMS:
+        reg = host.region(row, hc + ".mixd")[: KS * S * R.LOWRANK]
+        reg = reg.view(S, R.LOWRANK, KS, 2)[:, :, : KS - 1]
+        assert bool((reg[..., 1] == tag).all()), "down partials not written"
+        part = reg[..., 0].contiguous().view(torch.float32)
+        tt = host.region(row, hc + ".mixd")[TT_SLOT * S * R.LOWRANK :][: S * R.LOWRANK]
+        tt = tt.view(S, R.LOWRANK, 2)[:, : R.LOWRANK // 2]
+        assert bool((tt[..., 1] == tag).all()), "tt pairs not written"
+        tt = tt[..., 0].contiguous().view(torch.bfloat16).view(S, R.LOWRANK)
+        out = {"part": part.permute(2, 0, 1).contiguous(), "tt": tt}
+    else:
+        part = read("mixd", KS * S * R.LOWRANK).view(S, R.LOWRANK, KS)
+        out = {"part": part.permute(2, 0, 1).contiguous()}
     # slot 9: pairs (9 S + t) * 320 + 160 + b hold rstd[t, b]
     reg = host.region(row, hc + ".mixd")[GATE_SLOT * S * R.LOWRANK :][: S * R.LOWRANK]
     reg = reg.view(S, R.LOWRANK, 2)[:, R.LOWRANK // 2 : R.LOWRANK // 2 + 4]
@@ -172,11 +189,16 @@ def read_site(host, row: int, hc: str, inject: bool = True, tag: int = None) -> 
 def check_mix(got: dict, ref: R.MixRef, inject: bool = True):
     """Every output of a mixer launch against the reference envelope -> (ok, lines)."""
     lines, ok = [], True
+    nb = got["part"].shape[0]
     checks = [
         R.check_f32("rstd", got["rstd"], ref.rstd),
-        R.check_f32("down partials", got["part"], ref.part),
+        R.check_f32(
+            "down partials", got["part"], R.Val(ref.part.v[:nb], ref.part.e[:nb])
+        ),
         R.check_bf16("mixx", got["x"], ref.x_pre),
     ]
+    if "tt" in got:
+        checks.append(R.check_bf16("tt", got["tt"], ref.tt_pre))
     if inject:
         n = KS - 1
         checks += [
@@ -196,8 +218,13 @@ def check_mix(got: dict, ref: R.MixRef, inject: bool = True):
 def expected_written(S: int, inject: bool = True):
     """Pairs a mixer launch must write (and no more) in mixd / mixx / injp."""
     return {
-        # the 4 branch partials; slot 9: rstd [S][4]
-        "mixd": KS * S * R.LOWRANK + 4 * S,
+        # the 4 branch partials, or 3 and tt [S][160 pairs]; slot 9: rstd [S][4]
+        "mixd": (
+            (KS - 1) * S * R.LOWRANK + S * R.LOWRANK // 2
+            if mix_geom(S).SUMS
+            else KS * S * R.LOWRANK
+        )
+        + 4 * S,
         "mixx": S * R.HIDDEN // 2,
         # the inject partials of branches 0..2 and the gate
         "injp": ((KS - 1) * S * 4 + S * 4) if inject else 0,
