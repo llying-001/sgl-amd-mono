@@ -708,15 +708,19 @@ def test_the_verify_keys_carry_the_gfx1250_pool_contract():
 def test_the_hand_offs_as_codes_are_on_unless_the_environment_turns_them_off(
     monkeypatch,
 ):
-    monkeypatch.delenv("SGLANG_AMD_MONO_OG_CODES", raising=False)
-    assert runner.code_options() == {"og_codes": True}
-    monkeypatch.setenv("SGLANG_AMD_MONO_OG_CODES", "0")
-    assert runner.code_options() == {"og_codes": False}
-    # 5 .. 16 rows only: a launch of 4 rows keeps bf16
-    for r, coded in ((1, False), (2, True), (3, True), (4, True)):
-        key = MonoBuild(plan="gdn", nreq=r, ntok=4, og_codes=True)
-        assert LY.og_codes(key) is coded
-        assert not LY.og_codes(MonoBuild(plan="gdn", nreq=r, ntok=4))
+    names = ("og_codes", "mixx_codes")
+    for name in names:
+        monkeypatch.delenv(f"SGLANG_AMD_MONO_{name.upper()}", raising=False)
+    assert runner.code_options() == dict.fromkeys(names, True)
+    for name in names:
+        with monkeypatch.context() as m:
+            m.setenv(f"SGLANG_AMD_MONO_{name.upper()}", "0")
+            assert runner.code_options() == {n: n != name for n in names}
+        # 5 .. 16 rows only: a launch of 4 rows keeps bf16
+        for r, coded in ((1, False), (2, True), (3, True), (4, True)):
+            key = MonoBuild(plan="gdn", nreq=r, ntok=4, **{name: True})
+            assert getattr(LY, name)(key) is coded
+            assert not getattr(LY, name)(MonoBuild(plan="gdn", nreq=r, ntok=4))
 
 
 def test_the_tables_are_layer_rows_then_globals_then_the_final_mixer():

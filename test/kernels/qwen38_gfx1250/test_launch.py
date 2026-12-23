@@ -26,7 +26,8 @@ in another order than SGLang's) moves some of them by one bf16 step. So:
   mixer output;
 * a graph replay is bit-identical to the eager launch on the same inputs.
 
-The serving builds hand ``og`` over as FP8 codes (``SERVED``; launches of 5 .. 16 rows).
+The serving builds hand ``og`` and ``a.mixx`` over as FP8 codes (``SERVED``; launches of
+5 .. 16 rows).
 The comparisons with SGLang above run on the builds that hand bf16 over, whose values they
 can read; ``test_code_hand_offs_keep_every_bit`` holds the serving builds to those, and the
 replay tests run the serving builds.
@@ -74,7 +75,7 @@ KV_IDS = IDS + [i + "_kv8" for i in IDS[3:]]
 
 
 # the build options the runner turns on (``runner.code_options``)
-SERVED = {"og_codes": True}
+SERVED = {"og_codes": True, "mixx_codes": True}
 
 
 def _build(bench):
@@ -301,7 +302,8 @@ def test_stages_match_sglang_on_the_launchs_own_inputs(name, case):
 
 def _coded(key) -> dict:
     """The regions a build hands over as FP8 codes -> the elements of a row."""
-    return {"og": 6144} if LY.og_codes(key) else {}
+    out = {"og": 6144} if LY.og_codes(key) else {}
+    return {**out, "a.mixx": 2560} if LY.mixx_codes(key) else out
 
 
 @needs_gpu

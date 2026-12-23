@@ -113,9 +113,12 @@ EPOCH_WORDS = 64
 
 def code_options() -> dict:
     """The build options for hand-offs as FP8 codes (``MonoBuild``), on unless the environment
-    turns one off: ``SGLANG_AMD_MONO_OG_CODES=0`` (an A/B switch for the measurements on the
-    card; it goes away before the PR merges)."""
-    return {"og_codes": os.environ.get("SGLANG_AMD_MONO_OG_CODES", "1") != "0"}
+    turns one off: ``SGLANG_AMD_MONO_OG_CODES=0``, ``SGLANG_AMD_MONO_MIXX_CODES=0`` (A/B
+    switches for the measurements on the card; they go away before the PR merges)."""
+    return {
+        "og_codes": os.environ.get("SGLANG_AMD_MONO_OG_CODES", "1") != "0",
+        "mixx_codes": os.environ.get("SGLANG_AMD_MONO_MIXX_CODES", "1") != "0",
+    }
 
 
 def no_capture(what: str) -> None:
