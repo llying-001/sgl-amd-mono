@@ -98,6 +98,9 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # The attention block's output ``og`` goes to out_proj as FP8 codes of its producers, not
     # as bf16 (launches of 5 .. 16 rows; ``layout.og_codes``)
     og_codes: bool = False
+    # The same for the attention mixer's output ``a.mixx``, the input of in_proj / qsa_proj
+    # (``layout.mixx_codes``)
+    mixx_codes: bool = False
 
     def __post_init__(self) -> None:
         kinds = self.layers

@@ -519,6 +519,39 @@ def og_scale(S, t):
     return S * OG_CODES + t
 
 
+def mixx_codes(key) -> bool:
+    """Whether the launch of build key ``key`` hands a layer's ``a.mixx`` over as the FP8 codes
+    in_proj / qsa_proj multiply (``key.mixx_codes``, the rows of ``og_codes``). Pairs:
+
+    * ``mixx_code(t, i)``: the codes of columns 4 i .. 4 i + 3 of row t, the first in the
+      low byte;
+    * ``mixx_scale(S, t)``: the f32 scale of row t;
+    * ``mixx_amax(S, t, u)``: up task u's max |x| of row t, which the mixer's up tasks
+      exchange (from an even pair on: they load two at once).
+
+    ``m.mixx`` and the final mixer's output stay bf16."""
+    return key.mixx_codes and 4 < key.nreq * key.ntok <= 16
+
+
+MIXX_CODES = HIDDEN // 4  # code pairs a row of ``a.mixx``
+MIX_UPS = 40  # up tasks of a mixer site (``mix.UP_TASKS``)
+
+
+def mixx_code(t, i):
+    """The pair of ``a.mixx`` with columns 4 i .. 4 i + 3 of row t as FP8 codes."""
+    return t * MIXX_CODES + i
+
+
+def mixx_scale(S, t):
+    """The pair of ``a.mixx`` with the FP8 scale of row t."""
+    return S * MIXX_CODES + t
+
+
+def mixx_amax(S, t, u):
+    """The pair of ``a.mixx`` with up task u's max |x| of row t."""
+    return S * (MIXX_CODES + 2) + t * MIX_UPS + u
+
+
 def region_kind(name: str) -> str:
     """ "bf16" / "f32" / "i32" of region ``name`` ("L3.a.mixx", "a.mixx" or "mixx")."""
     return REGION_KINDS[name.rsplit(".", 1)[-1]]
