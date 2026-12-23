@@ -65,9 +65,20 @@ def down_ranked(T: int) -> bool:
     return DOWN_RANKED and WAVES // 4 < T <= WAVES
 
 
+# Whether in_proj of a launch of 5 to 16 rows reads the memory of the CTA's GDN core unit ahead (gdn_core.core_ahead):
+# "1" = yes, "0" (default) = no. Read when a kernel is built.
+STATE_EARLY = os.environ.get("SGLANG_AMD_MONO_STATE_EARLY", "0") == "1"
+
+
+def state_early(T: int) -> bool:
+    """Whether a launch of T rows reads the GDN core's state in in_proj."""
+    return STATE_EARLY and WAVES // 4 < T <= WAVES
+
+
 def build_switches() -> tuple:
     """What a build's cache key needs besides its ``MonoBuild`` and the sources; empty at the defaults."""
-    return (("down_ranked", SHARED_ROWS, RANK_RAMP),) if DOWN_RANKED else ()
+    ranked = (("down_ranked", SHARED_ROWS, RANK_RAMP),) if DOWN_RANKED else ()
+    return ranked + ((("state_early",),) if STATE_EARLY else ())
 
 
 # ---------------------------------------------------------------- dies and placement

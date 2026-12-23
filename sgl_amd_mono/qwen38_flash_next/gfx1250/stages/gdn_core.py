@@ -107,6 +107,7 @@ from ..config import (
 )
 
 assert (GDN_DK, GDN_DV, GDN_HV % GDN_HK) == (128, 128, 0)
+assert GDN_KEY_DIM == GDN_HK * GDN_DK
 GQA = GDN_HV // GDN_HK  # value heads a key head
 CONV_K = 4
 SPLIT = 4  # 32-row splits of a unit: the og_amax partials of a (row, head)
@@ -766,6 +767,63 @@ def _norm_sum(c, x):
     for k in (8, 4, 2):
         s = _xor_add(s, k)
     return s
+
+
+# ---------------------------------------------------------------- the unit's memory, ahead of the stage
+AHEAD_THREADS = 192  # threads ``core_ahead`` needs at least: six waves
+PIECE = 4  # i32 words a load
+STATE_PIECES = GDN_DV * GDN_DK // 2 // PIECE  # a unit's bf16 state: 32 KB
+TAP_WORDS = CONV_K // 2  # of a channel's bf16 conv taps; of 128 channels: 1 KB
+WIN_BYTES = 3 * 2  # of a channel's committed window, bf16 [3]; of 128 channels: 768 B
+
+
+def _either(cond, a, b):
+    """``a if cond else b`` for host ints and for traced values."""
+    if isinstance(cond, bool):
+        return a if cond else b
+    return cond.select(fx.Int32(a), fx.Int32(b))
+
+
+def ahead_conv(i, words, kh, hv):
+    """i32 word of piece ``i`` of the unit's conv operands, ``words`` for 128 channels: q, k (key head
+    ``kh``), then v (value head ``hv``). Past those: past the end of the pool."""
+    per = words // PIECE
+    part = i // per
+    head = _either(part == 0, kh, _either(part == 1, GDN_HK + kh, 2 * GDN_HK + hv))
+    return _either(part < 3, head * words + (i % per) * PIECE, OOB // 4)
+
+
+def core_ahead(c, layer, i, n, base=0, mode="bid"):
+    """Thread ``i`` of ``n`` (>= ``AHEAD_THREADS``; both may be traced) reads its share of the memory
+    the core unit of this CTA (``stage_core``'s ``base``, ``mode``) reads when it starts: the state, the
+    conv taps, the committed windows. -> vectors for a fake use where the thread can wait for them.
+
+    Called a stage early, for the L2: the unit then finds the lines there and the end of the stage no
+    longer hangs on the CTA's own reads. Nothing but time depends on it: no other CTA waits for it, the
+    values are dropped and the stage loads again. They are plain loads because on this part a prefetch
+    instruction hardly warms the L2, and of whole pieces because a line may be filled in part."""
+    assert units_per_cta(c.R) == 1, c.R
+    job = c.placed(base, mode)
+    live = job < GDN_HV * c.R
+    u = _Unit(c, layer, fx.min(job, GDN_HV * c.R - 1), 0)
+    # descriptors of the exact size: a load past the end returns 0 without traffic, and so does every
+    # load of a CTA without a unit
+    nbytes = STATE_PIECES * PIECE * 4
+    slot = c.ptr(layer, LY.P_SSM_STATE) + fx.Int64(u.ms) * SSM_SLOT_BYTES
+    state = c.rsrc_if(slot + fx.Int64(u.hv) * nbytes, live, nbytes)
+    taps = c.rsrc_if(c.ptr(layer, LY.P_CONV_W), live, GDN_CONV_DIM * TAP_WORDS * 4)
+    slot = c.ptr(layer, LY.P_CONV_STATE) + fx.Int64(u.ms) * LY.CONV_SLOT_BYTES
+    wins = c.rsrc_if(slot, live, GDN_CONV_DIM * WIN_BYTES)
+    rounds = -(-STATE_PIECES // AHEAD_THREADS)
+    at = [(state, (i + j * n) * PIECE) for j in range(rounds)]
+    at.append((taps, ahead_conv(i, GDN_DK * TAP_WORDS, u.kh, u.hv)))
+    at.append((wins, ahead_conv(i, GDN_DK * WIN_BYTES // 4, u.kh, u.hv)))
+    got = [fx.Vector(bo.buffer_load(r, w, vec_width=PIECE, dtype=T.i32)) for r, w in at]
+    # the byte addresses live as long as the loads: LLVM waits for a load's translation (XCNT) before
+    # it reuses its address register
+    adr = [w * 4 for _, w in at]
+    adr += [adr[-1]] * (-len(adr) % 4)
+    return got + [_vec(adr[k : k + 4]) for k in range(0, len(adr), 4)]
 
 
 def _idle(c):
