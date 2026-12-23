@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The hand-offs as FP8 codes (``layout.og_codes``) on the CPU: the kernel's own producer and
+consumer code on ``lane_sim``'s 32-lane model, every wave that takes part in one launch.
+
+Whatever order the waves run in: each pair has one writer, every pair a consumer waits for (its
+gate's sample too) gets written, nobody deadlocks, and what lands in a consumer CTA's LDS is
+SGLang's quantization of the bf16 rows, byte for byte in element order, with its scale."""
+
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from qwen38_gfx1250 import lane_sim as LS
+from qwen38_gfx1250.reference import fp8_codes_ref
+
+from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+from sgl_amd_mono.qwen38_flash_next.gfx1250.config import MonoBuild
+from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import gdn_core as GC
+from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import proj as PJ
+from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
+
+N = LS.N
+POISON = 0x7FC0DEAD  # LDS nobody wrote
+
+
+def _rows(S, K, seed, peak="any"):
+    """bf16 rows of very different magnitude: an all-zero one, one of subnormals and tiny
+    values, negative maxima. ``peak``: where the rows' maxima are ("first", "last": that
+    element of every row, so a partial that is left out of a row's max shows)."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(S, K, generator=g) * torch.logspace(-6, 4, S).view(-1, 1)
+    x[1] = 0.0
+    x[2] *= 1e-36
+    x[S - 1, K // 2 + 5] = -1.5 * x[S - 1].abs().max()
+    if peak != "any":
+        x[:, 0 if peak == "first" else -1] = -1.7 * x.abs().amax(-1)
+    return x.to(torch.bfloat16)
+
+
+def _lds(M):
+    return np.full(M.WORDS, POISON, np.int64).astype(np.int32)
+
+
+def _regions(key, *names):
+    pairs = dict(LY.region_pairs(key.nreq * key.ntok, key.nreq))
+    return {n: LS.Region(pairs[n]) for n in names}
+
+
+def _staging(key, regions, M, name, args, want, stride, bids, nsw):
+    """The staging waves of the CTAs ``bids`` (+ the check of what they left in LDS)."""
+    P = LS.load(PJ, ["_stage_codes"], _gate=LS.gate, **LS.kernel_math())
+    S = key.nreq * key.ntok
+    waves, checks = [], []
+    for bid in bids:
+        lds = _lds(M)
+        for sw in range(nsw):
+            c = LS.Ctx(key, M, regions, lds, bid, 16 - nsw + sw)
+
+            def run(c=c, sw=sw):
+                c.barriers = 0
+                P._stage_codes(c, c.mb(0, name), *args, sw, nsw, (M.ACT, stride))
+                assert c.barriers == 1
+
+            waves.append(run)
+
+        def check(lds=lds, bid=bid):
+            codes, scale = want
+            for t in range(S):
+                got = lds[M.ACT + t * stride :][: codes.shape[1]]
+                assert np.array_equal(got, codes[t].numpy()), (bid, t)
+            got = torch.from_numpy(lds[M.ASC : M.ASC + S].copy()).view(torch.float32)
+            assert torch.equal(got, scale), bid
+            used = np.zeros(M.WORDS, bool)
+            used[M.ASC : M.ASC + S] = True
+            for t in range(S):
+                used[M.ACT + t * stride :][: codes.shape[1]] = True
+            assert (lds[~used] == _lds(M)[0]).all(), "a store past the rows"
+
+        checks.append(check)
+    return waves, checks
+
+
+def _out_staging(key, regions, M, og, bids=(0, 1, 38, 255), nsw=12):
+    S = key.nreq * key.ntok
+    args = (LY.OG_CODES, LY.og_code, lambda t: LY.og_scale(S, t))
+    stride = LY.act_stride8(6144)
+    return _staging(key, regions, M, "og", args, fp8_codes_ref(og), stride, bids, nsw)
+
+
+def _gdn_waves(key, regions, M, og):
+    """The output waves of the 48 R units: a wave holds L / 2 tokens of its (request, head)."""
+    G = LS.load(GC, ["_out_codes"], _mstore=LS.mstore, **LS.kernel_math())
+    words = og.view(torch.int32).numpy()  # the bf16 pair words [S][3072]
+    L, nt, waves = key.ntok, key.ntok // 2, []
+    for unit in range(GC.GDN_HV * key.nreq):
+        r, hv = divmod(unit, GC.GDN_HV)
+        for w in range(2):
+            rows = []
+            for t in range(r * L + w * nt, r * L + (w + 1) * nt):
+                # where ``_out_wave`` puts the bf16 pairs
+                at = (hv * 128 + 4 * LS.LANE) // 2
+                rows.append((t, [LS.V(words[t, at]), LS.V(words[t, at + 1])]))
+            c = LS.Ctx(key, M, regions, None, unit, 14 + w)
+            u = SimpleNamespace(hv=hv)
+            waves.append(
+                lambda c=c, u=u, rows=rows: G._out_codes(
+                    c, u, c.mb(0, "og"), c.mb(0, "og_amax"), rows
+                )
+            )
+    return waves
+
+
+def _qsa_waves(key, regions, M, og):
+    """Waves 0 .. 7 of a row's 32 merge tasks, their maxima in LDS as ``_merge_close``."""
+    ld8 = lambda p: [LS.ptr_load(p + i) for i in range(8)]
+    Q = LS.load(QA, ["_merge_codes"], _ld8=ld8, **LS.kernel_math())
+    lm = QA._merge_lds(True)
+    v, waves = og.float().numpy(), []
+    for t in range(og.shape[0]):
+        for pk in range(QA.MERGE_TASKS):
+            lds = _lds(M)
+            for wave in range(8):
+                hq = 8 * (LS.LANE // 16) + wave
+                head = (pk // QA.DTILES) * QA.HPK + np.minimum(hq, QA.HPK - 1)
+                y = v[t, head * QA.HD + (pk % QA.DTILES) * 16 + LS.LANE % 16]
+                y = np.where(hq < QA.HPK, y, np.float32(1e30))  # the tile's unused rows
+                top = np.abs(y[hq < QA.HPK]).max()
+                lds[M.W0 + lm.AMX + wave] = np.float32(top).view(np.int32)
+                c = LS.Ctx(key, M, regions, lds, t * QA.MERGE_TASKS + pk, wave)
+                waves.append(
+                    lambda c=c, a=(t, pk, lm, LS.V(hq), LS.V(y)): Q._merge_codes(
+                        c, 0, *a
+                    )
+                )
+    return waves
+
+
+def _check_region(region, codes, scale, tag=77):
+    """The region holds the reference's codes and scales, each written once, and no more."""
+    S, n = codes.shape
+    want = torch.cat([codes.reshape(-1), scale.view(torch.int32)])
+    assert sorted(region.by) == list(range(S * n + S))
+    assert torch.equal(torch.from_numpy(region.val[: S * n + S].copy()), want)
+    assert (region.tag[: S * n + S] == tag).all()
+
+
+@pytest.mark.parametrize("peak", ["any", "first", "last"])
+@pytest.mark.parametrize("kind", ["gdn", "qsa"])
+@pytest.mark.parametrize("R,L", [(2, 4), (3, 4), (4, 4)])
+def test_og_codes(kind, R, L, peak):
+    key = MonoBuild(plan=kind, nreq=R, ntok=L, og_codes=True)
+    S, M = R * L, LY.lds_map(R * L)
+    assert LY.og_codes(key)
+    og = _rows(S, 6144, seed=S, peak=peak)
+    regions = _regions(key, "og", "og_amax")
+    make = _gdn_waves if kind == "gdn" else _qsa_waves
+    readers, checks = _out_staging(key, regions, M, og)
+    waves = readers + make(key, regions, M, og)
+    if S > 8:
+        random.Random(S).shuffle(waves)
+    LS.run_waves(waves, regions.values())
+    _check_region(regions["og"], *fp8_codes_ref(og))
+    for check in checks:
+        check()
+    if kind == "gdn":  # the heads' maxima
+        am = torch.from_numpy(regions["og_amax"].val[: S * 48].copy())
+        want = og.float().abs().view(S, 48, 128).amax(-1).reshape(-1)
+        assert torch.equal(am.view(torch.float32), want)
+
+
+@pytest.mark.parametrize("nsw", [4, 8, 12])
+def test_out_proj_staging_reads_every_code_once(nsw):
+    """Any CTA of the grid (its gate's sample pair differs), any split of the 16 waves."""
+    key = MonoBuild(plan="gdn", nreq=4, ntok=4, og_codes=True)
+    M, og = LY.lds_map(16), _rows(16, 6144, seed=1)
+    regions = _regions(key, "og")
+    codes, scale = fp8_codes_ref(og)
+    r = regions["og"]
+    words = torch.cat([codes.reshape(-1), scale.view(torch.int32)]).numpy()
+    r.val[: len(words)], r.tag[: len(words)] = words, 77
+    waves, checks = _out_staging(key, regions, M, og, range(0, 256, 5), nsw)
+    assert LS.run_waves(waves, regions.values()) == 1
+    for check in checks:
+        check()
+
+
+def test_the_model_sees_a_deadlock_and_a_second_writer():
+    key = MonoBuild(plan="gdn", nreq=2, ntok=4, og_codes=True)
+    M, og = LY.lds_map(8), _rows(8, 6144, seed=2)
+    regions = _regions(key, "og", "og_amax")
+    waves = _gdn_waves(key, regions, M, og)
+    with pytest.raises(AssertionError, match="deadlock"):
+        LS.run_waves(waves[:-1], regions.values())
+    regions = _regions(key, "og", "og_amax")
+    waves = _gdn_waves(key, regions, M, og)
+    waves[0].__defaults__[0].bid = 999  # unit 0 a second time, on another CTA
+    again = _gdn_waves(key, regions, M, og)[0]
+    with pytest.raises(AssertionError, match="second writer"):
+        LS.run_waves(waves + [again], regions.values())
+
+
+@pytest.mark.parametrize("R,L,on", [(1, 4, False), (2, 4, True), (3, 4, True), (4, 4, True), (5, 4, False),
+                                    (4, 1, False), (5, 1, True), (4, 2, True), (8, 4, False)])  # fmt: skip
+def test_the_option_takes_5_to_16_rows(R, L, on):
+    kw = {"plan": "qsa", "nreq": R, "ntok": L}
+    assert LY.og_codes(MonoBuild(**kw, og_codes=True)) == on
+    assert not LY.og_codes(MonoBuild(**kw))
