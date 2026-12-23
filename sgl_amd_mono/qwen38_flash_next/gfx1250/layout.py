@@ -12,6 +12,7 @@ The mailbox contract (``scratch_layout``: region names, sizes, order and meaning
 frozen: it is byte-identical to the gfx950 layout for every (n_layers, T, R). Host
 code and every stage address a region by name only."""
 
+import os
 from types import SimpleNamespace
 
 from sgl_amd_mono.common.arch import WAVE
@@ -47,6 +48,26 @@ def check_target():
             "qwen38_flash_next/gfx1250 is laid out for 256 CTAs x 512 threads = 16 wave32; "
             f"this process has BLOCKS={BLOCKS} THREADS={THREADS} WAVES={WAVES} WAVE={WAVE}"
         )
+
+
+# ---------------------------------------------------------------- switches
+# How the down tasks of 5 to 16 rows are shared out (stages/moe_down.py, "Shares by rank"): "1" = by the order in
+# which the CTAs come out of gate/up, "0" (default) = evenly. Read when a kernel is built.
+DOWN_RANKED = os.environ.get("SGLANG_AMD_MONO_DOWN_RANKED", "0") == "1"
+SHARED_ROWS = 4  # by rank: the shared expert's rows a task slot (else 1)
+RANK_RAMP = (
+    4  # by rank: the tasks a die's first CTA gets above the mean, its last one below it
+)
+
+
+def down_ranked(T: int) -> bool:
+    """Whether a launch of T rows shares its down tasks out by rank."""
+    return DOWN_RANKED and WAVES // 4 < T <= WAVES
+
+
+def build_switches() -> tuple:
+    """What a build's cache key needs besides its ``MonoBuild`` and the sources; empty at the defaults."""
+    return (("down_ranked", SHARED_ROWS, RANK_RAMP),) if DOWN_RANKED else ()
 
 
 # ---------------------------------------------------------------- dies and placement
@@ -559,6 +580,13 @@ def region_pairs(T: int, R: int = 1) -> list:
     return out
 
 
+# A layer's claim counters (int32, one a die, each on cache lines of its own; not tagged pairs): every CTA of
+# the die adds one a launch. Zero at first, never reset: a launch adds ``DIE_CTAS``, so the counts of a launch
+# are consecutive and distinct modulo ``DIE_CTAS`` from any start.
+CLAIMS = "dclaim"
+CLAIM_STRIDE = 256
+
+
 def scratch_layout(n_layers: int, T: int, R: int = 1):
     """Byte offsets of every tagged-pair mailbox, one region per (layer, stage), and
     the total size. T = rows, R = requests. Region ``"L<layer>.<name>"`` holds pairs
@@ -571,4 +599,8 @@ def scratch_layout(n_layers: int, T: int, R: int = 1):
         for name, pairs in per_layer:
             regions[f"L{layer}.{name}"] = off
             off += padded(pairs * 8, 256)
+        # (inside the layer's block: launches of 3 and of 4 layers share a buffer)
+        if down_ranked(T):
+            regions[f"L{layer}.{CLAIMS}"] = off
+            off += DIES * CLAIM_STRIDE
     return regions, off

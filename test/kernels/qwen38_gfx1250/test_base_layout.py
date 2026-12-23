@@ -29,6 +29,7 @@ def test_scratch_layout_is_the_gfx950_contract(n_layers, T, R):
 @pytest.mark.parametrize("n_layers,T,R", SHAPES)
 def test_scratch_regions_are_named_ordered_and_disjoint(n_layers, T, R):
     regions, total = LY.scratch_layout(n_layers, T, R)
+    regions = {n: o for n, o in regions.items() if not n.endswith(f".{LY.CLAIMS}")}
     pairs = dict(LY.region_pairs(T, R))
     assert total % 256 == 0 and len(regions) == n_layers * len(pairs)
     spans = sorted(
@@ -43,6 +44,27 @@ def test_scratch_regions_are_named_ordered_and_disjoint(n_layers, T, R):
             "ple_kv", "ple_h", "ple_ssq", "mtp_h", "mtp_ssq"]  # fmt: skip
     have = {n.rsplit(".", 1)[-1] for n in pairs}
     assert set(want) <= have and ("gupart" in have) == (T > 28)
+
+
+@pytest.mark.parametrize("T,R", [(8, 2), (12, 3), (16, 4)])
+def test_the_claim_counters_have_cache_lines_of_their_own(monkeypatch, T, R):
+    """Two counters a layer, a die's on lines nothing else of the layer uses, at the same place in every launch of the
+    width (launches of 3 and 4 layers share a buffer: a counter is no tagged pair). Off: no counter, gfx950's layout."""
+    monkeypatch.setattr(LY, "DOWN_RANKED", False)
+    off = LY.scratch_layout(6, T, R)
+    assert not any(n.endswith(LY.CLAIMS) for n in off[0])
+    monkeypatch.setattr(LY, "DOWN_RANKED", True)
+    size = {n: 8 * p for n, p in LY.region_pairs(T, R)} | {
+        LY.CLAIMS: LY.DIES * LY.CLAIM_STRIDE
+    }
+    longest, total = LY.scratch_layout(6, T, R)
+    spans = sorted((o, o + size[n.split(".", 1)[1]]) for n, o in longest.items())
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])) and spans[-1][1] <= total
+    for i in range(6):
+        assert longest[f"L{i}.{LY.CLAIMS}"] % 256 == 0 and LY.CLAIM_STRIDE % 128 == 0
+    for n_layers in (3, 5):
+        regions = LY.scratch_layout(n_layers, T, R)[0]
+        assert all(longest[n] == o for n, o in regions.items())
 
 
 def test_die_slots_and_placement_modes():

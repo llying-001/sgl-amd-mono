@@ -959,6 +959,7 @@ def _regions(key, scratch):
     """Name -> (first, end) byte address of the launch's mailbox regions."""
     at = LY.scratch_layout(len(key.layers) + 2, key.rows, key.nreq)[0]
     size = {n: 8 * p for n, p in LY.region_pairs(key.rows, key.nreq)}
+    size[LY.CLAIMS] = LY.DIES * LY.CLAIM_STRIDE
     return {k: (scratch + o, scratch + o + size[k.split(".", 1)[1]]) for k, o in at.items()}  # fmt: skip
 
 
@@ -976,17 +977,23 @@ def _polled(key):
     return names + ([f"L{len(key.layers) + 1}.a.mixd"] if key.final_mix else [])
 
 
+@pytest.mark.parametrize("ranked", [False, True])
 @pytest.mark.parametrize("max_reqs", [2, 4])
-def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
+def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(
+    max_reqs, ranked, monkeypatch
+):
     # the attention hands P over as plain words (stages/qsa_attn.py): on the tags of a launch
     # of another width, whose regions lie elsewhere, one of them passes for a tag at the step
     # that has its value
     pytest.importorskip("flydsl")
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.qsa_attn import P_WORDS, PART_ROW
 
+    monkeypatch.setattr(
+        LY, "DOWN_RANKED", ranked
+    )  # (its counters are untagged words too)
     issued, _keep = _issued(max_reqs)
     assert len(issued) == max_reqs * (13 + 2)
-    words, tags = {}, {}
+    words, tags, counters = {}, {}, set()
     for who, key, scratch in issued:
         width = (who, key.nreq, key.ntok)
         at = _regions(key, scratch)
@@ -997,6 +1004,8 @@ def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
                 for t in range(key.rows)
             )
         tags.setdefault(width, set()).update((n, *at[n]) for n in _polled(key))
+        counters.update(at[n] for n in at if n.endswith(LY.CLAIMS))
+    assert bool(counters) is ranked
     bad = [
         (a, "on", name, "of", b)
         for a in words
@@ -1006,3 +1015,6 @@ def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
         if any(p < hi and lo < q for p, q in words[a])
     ]
     assert not bad, bad
+    # a counter is in no launch's polled regions, its own width's included
+    for name, lo, hi in (r for v in tags.values() for r in v):
+        assert not any(p < hi and lo < q for p, q in counters), name
