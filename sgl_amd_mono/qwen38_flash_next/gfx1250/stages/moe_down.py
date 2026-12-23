@@ -60,9 +60,10 @@ itself in when the last loads of its gate/up tasks are out (``claim``: one atomi
 ``LY.CLAIMS``), and its rank ``r`` in that order, not its index, picks its tasks: die tasks ``[b(r), b(r + 1))``
 of ``rank_bound``, ``LY.RANK_RAMP`` tasks more than the mean for the first CTA, as many fewer for the last. The
 ranks of a die are a permutation of its CTAs whatever the order, so every task has one owner, and a task's
-records do not depend on who computes them. The last ranks get the last slots, whose ``mid`` records are the last
-to arrive. The shared expert's rows go ``LY.SHARED_ROWS`` to a slot instead of one: its weights are read S / 4
-times. The combine stays where it is.
+records do not depend on who computes them. The last ranks get the last slots: the last routed ones, whose
+``mid`` records are the last to arrive, then the shared expert's (gate/up's first slot, so those are there). The
+shared expert's rows go ``LY.SHARED_ROWS`` to a slot instead of one: its weights are read S / 4 times; what such
+a task costs beside a routed one is not measured. The combine stays where it is.
 
 Interfaces: ``mid`` and the LDS route tables are ``stages/moe_route.py``'s; ``h1``, ``m.injp``, ``dpart``, ``h2``,
 ``h2ssq`` are ``layout.scratch_layout`` regions. ``dpart`` (shared slots; whole tiles: a test's ``tap``)
