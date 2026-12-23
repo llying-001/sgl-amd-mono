@@ -23,11 +23,14 @@ from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.moe_route import P_SGATE
 
 WAVE = 32
 P_ROUTER, P_GU, P_GU_S = LY.P_ROUTER, LY.P_GU, LY.P_GU_S
+P_DN, P_DN_S = LY.P_DN, LY.P_DN_S
 G_STAMPS, G_DBG, G_X = LY.G_TEST0, LY.G_TEST1, LY.G_TEST2
 FEED_BID0 = 200  # the CTAs that feed x in a timing launch: one a row
 FEED_TICKS = 300  # ... this many clock ticks (10 ns) after they entered
 STAMPS = 32  # int64 clock stamps a CTA
 __all__ = [
+    "P_DN",
+    "P_DN_S",
     "P_GU",
     "P_GU_S",
     "P_ROUTER",

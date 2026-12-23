@@ -46,6 +46,9 @@ a channel polls only partials produced on its own die.
   tasks ``[ceil(gw n / 2048), ceil((gw + 1) n / 2048))``: one task a wave or none at R = 1, at most two at
   R = 2. A task = 20 ``b128`` weight loads + 5 scale words; a wave keeps its next two tasks in flight
   (<= 40 ``b128``), issued before anything is polled, and issues task r + 2 after task r's WMMAs.
+* up to 16 rows (``brings_tasks``) those two tasks are in flight before the stage starts, as on whole tiles:
+  ``moe_gu.stage_gate_up`` issues them behind its own weights (``task_source``, ``chunk_issue``; ``moe_state``:
+  "down").
 * a CTA's waves cover a contiguous task range, i.e. at most ``down_nsl(S)`` slots; it stages those slots' routed
   mid rows (one poll, one ``b128`` a thread and item) into LDS: column n of a WMMA = row n of the step.
 * outputs of a task: bf16 pairs to ``dpart`` at the (row, rank) pair's records (store instructions under
@@ -372,6 +375,16 @@ def down_ptrs(c, layer):
     return ptrs[2:] if ptrs else (c.ptr(layer, P_DN), c.ptr(layer, P_DN_S))
 
 
+def task_range(c, ns):
+    """(k_lo, k_hi): the die tasks [k_lo, k_hi) of this wave for a step of ``ns`` route slots."""
+    ntask = task_slots(ns, c.S) * SRD
+    gw = (c.dslot & (DIE_CTAS - 1)) * WAVES + c.wave
+    return (
+        (gw * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
+        ((gw + 1) * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
+    )
+
+
 def down_plan(c, layer, out_global=False):
     """The stage's wave-uniform plan (scalar registers): the step's slots, this wave's die tasks
     [k_lo, k_hi), the CTA's die tasks [c_lo, c_hi) and first slot, the pointers the stage reads through
@@ -383,14 +396,14 @@ def down_plan(c, layer, out_global=False):
     ns = uniform(fx.ptr_load(c.xi + (c.M.PERS + rl.NSV)))
     ntask = task_slots(ns, c.S) * SRD
     cl = c.dslot & (DIE_CTAS - 1)
-    gw = cl * WAVES + c.wave
+    k_lo, k_hi = task_range(c, ns)
     c_lo = (cl * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4)
     dn, dns = down_ptrs(c, layer)
     P = {
         "ns": ns,
         "cl": cl,
-        "k_lo": (gw * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
-        "k_hi": ((gw + 1) * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
+        "k_lo": k_lo,
+        "k_hi": k_hi,
         "c_lo": c_lo,
         "c_hi": ((cl + 1) * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4),
         "s_lo": _udiv(c_lo, SRD),
@@ -409,18 +422,26 @@ def pin_s(v):
     llvm.InlineAsmOp(None, [as_ir_value(v)], "", "r", has_side_effects=True)
 
 
+def _task_at(c, k):
+    """(task slot, super-row) of die task ``k``."""
+    s = _udiv(k, SRD)
+    return s, c.die * SRD + (k - s * SRD)
+
+
+def _task_addr(dn, dns, e, sr):
+    """The byte addresses of super-row ``sr`` of expert ``e``'s ``w2`` and of its scale words."""
+    wb = dn + fx.Int64(e) * DN_BYTES + fx.Int64(sr) * (2 * TILE_WORDS * 4)
+    return wb, dns + fx.Int64(e) * DN_SBYTES + fx.Int64(sr) * (SR_SWORDS * 4)
+
+
 def _task_bases(c, P, r):
     """(task slot, super-row, weight base, scale base) of the wave's task r (die task ``k_lo + r``): the byte
     addresses of its 32 rows of ``w2`` and of their scale words, in scalar registers."""
     rl = RouteLayout(c.S)
-    k = P["k_lo"] + r
-    s = _udiv(k, SRD)
-    sr = c.die * SRD + (k - s * SRD)
+    s, sr = _task_at(c, P["k_lo"] + r)
     # (the shared expert's one-row slots all read the route slot ns - 1: expert 512)
     e = uniform(fx.ptr_load(c.xi + (c.M.PERS + rl.SLOT_E + fx.min(s, P["ns"] - 1))))
-    wb = P["dn"] + fx.Int64(e) * DN_BYTES + fx.Int64(sr) * (2 * TILE_WORDS * 4)
-    sb = P["dns"] + fx.Int64(e) * DN_SBYTES + fx.Int64(sr) * (SR_SWORDS * 4)
-    return s, sr, wb, sb
+    return s, sr, *_task_addr(P["dn"], P["dns"], e, sr)
 
 
 def _task_loads(c, P, r):
@@ -457,6 +478,65 @@ def _task_loads(c, P, r):
         for tt in range(2)
     ]
     return {"a": a, "sa": sa, "s": s, "sr": sr}
+
+
+# ---- the weights of a wave's first tasks, issued during gate/up (``moe_gu.gate_up_ahead``)
+TASKS_AHEAD = 2  # as many as a wave holds in this stage before anything is polled
+
+
+def brings_tasks(S):
+    """Whether gate/up hands the waves' first ``TASKS_AHEAD`` tasks over in registers (170 VGPRs)."""
+    return not whole_tiles(S) and S <= 16
+
+
+def task_source(c, layer, ns, r, expert):
+    """Where the weights of this wave's task r are, before the route tables are in LDS: (addresses of the
+    super-row's two 16-row tiles, address of its scale words, bytes: 0 when the wave has no such task).
+    ``expert(s)``: the expert of route slot s."""
+    k_lo, k_hi = task_range(c, ns)
+    s, sr = _task_at(c, k_lo + r)
+    wb, sb = _task_addr(*down_ptrs(c, layer), expert(fx.min(s, ns - 1)), sr)
+    nb = (k_lo + r < k_hi).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+    return wb, wb + TILE_WORDS * 4, sb, nb
+
+
+def chunk_issue(src, off, kc):
+    """K chunk ``kc`` of a super-row, in flight: ([A operand a tile], scale dword), what ``moe_gu.gu_issue``
+    returns. ``src``: a ``task_source``. A gate/up super-row has the same lane map: ``off`` is its
+    ``gu_lane_off``."""
+    *tiles, sb, nb = src
+
+    def ld(addr, i, n):
+        return bo.buffer_load(
+            rsrc(addr, nb), i, vec_width=n, dtype=T.i32, cache_modifier=CM_NT
+        )
+
+    a = [
+        _cat([fx.Vector(ld(t, off[0] + kc * 256 + q * 128, 4)) for q in range(2)])
+        for t in tiles
+    ]
+    return a, fx.Int32(ld(sb, off[1] + kc * 32, 1))
+
+
+def no_chunks(n):
+    """``n`` chunks (``chunk_issue``) of undefined words."""
+
+    def v8():
+        return fx.Vector(llvm.PoisonOp(T.vec(8, T.i32)).result)
+
+    return [([v8(), v8()], fx.Int32(llvm.PoisonOp(T.i32).result)) for _ in range(n)]
+
+
+def _first_loads(c, layer, P, r):
+    """The wave's task r < ``TASKS_AHEAD`` as ``_task_loads`` returns it: from the chunks that gate/up issued, or,
+    with the stage alone in a test launch, issued here."""
+    chunks = moe_state(c).get(("down", layer))
+    if chunks is None:
+        return _task_loads(c, P, r)
+    s, sr = _task_at(c, P["k_lo"] + r)
+    own = chunks[r * KCH : (r + 1) * KCH]
+    a = [[tiles[tt] for tiles, _ in own] for tt in range(2)]
+    return {"a": a, "sa": [sa for _, sa in own], "s": s, "sr": sr}
 
 
 def stage_plan(S):
@@ -661,14 +741,14 @@ def _chain(c, P, dpart, XQ, XS, k, prev):
 
 
 @flyc.jit
-def _first_tasks(c, P, mid, dpart, XQ, XS, st0, first, l0):
+def _first_tasks(c, layer, P, mid, dpart, XQ, XS, st0, first, l0):
     """The wave has task 0 (weights ``l0`` issued): task 1's weights if it has one, the staging, the tasks."""
     if const_expr(down_rounds(c.S) == 1):
         _stage_finish(c, P, mid, XQ, XS, st0, first)
         _down_task(c, P, dpart, XQ, XS, l0)
     else:
         if P["k_hi"] > P["k_lo"] + 1:
-            l1 = _task_loads(c, P, 1)
+            l1 = _first_loads(c, layer, P, 1)
             _stage_finish(c, P, mid, XQ, XS, st0, first)
             _down_task(c, P, dpart, XQ, XS, l0)
             _chain(c, P, dpart, XQ, XS, 2, l1)
@@ -703,7 +783,7 @@ def _down_shared(c, layer, h1_src, out_global, after_issue, plan):
     16 waves of a CTA run): a wave without a task issues and computes
     nothing, a wave whose (slot, row) is not routed skips the staging, and only the waves of rows t < S run
     the combine. Order in a wave: the staging poll's first loads, the weights of its first two tasks (both
-    before anything is waited for), the staging, the tasks."""
+    before anything is waited for; ``brings_tasks``: they are in flight already), the staging, the tasks."""
     S = c.S
     # the staging area: the top of the work area, clear of the gate/up stage's rows (which start at M.ACT), so
     # a wave may enter this stage while other waves of its CTA are still in gate/up
@@ -722,9 +802,9 @@ def _down_shared(c, layer, h1_src, out_global, after_issue, plan):
     st0 = _stage_round(c, P, mid, 0)
     first = st0["parts"][0]()
     if P["k_hi"] > P["k_lo"]:
-        l0 = _task_loads(c, P, 0)
+        l0 = _first_loads(c, layer, P, 0)
         c.stamp(TL0 + 1)
-        _first_tasks(c, P, mid, dpart, XQ, XS, st0, first, l0)
+        _first_tasks(c, layer, P, mid, dpart, XQ, XS, st0, first, l0)
     else:
         _stage_finish(c, P, mid, XQ, XS, st0, first)
     c.stamp(TL0 + 3)

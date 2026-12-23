@@ -26,6 +26,12 @@ MoE block, so the memory must not idle between them. A wave without a task (more
 loads down weights meanwhile (``down_early``): what some CTAs have more of than others once the CTA's last gate/up
 load is out, the rest behind its ``mid`` records. (Not earlier: a CTA's memory pipeline is first in, first out,
 and records that wait behind weights hold up every consumer.)
+
+With more rows (``gate_up_ahead``: S = 5 .. 16) most waves have a task, so the busy ones go on too: a down task's K
+chunk is the same loads as a gate/up one's (4 ``b128`` + a scale dword), and a wave's window of ``GU_WINDOW``
+chunks runs from its last gate/up chunk straight into its next task: its block task of the second round if it
+has one, else its first down task. So a CTA keeps the same bytes in flight until its ``mid`` records are out;
+what else the wave can hold of its first two down tasks follows them.
 """
 
 import flydsl.compiler as flyc
@@ -167,10 +173,11 @@ def gu_issue(c, rw, rs, kc):
     return tiles, fx.Int32(sa)
 
 
-def gu_chain(c, rw, rs, pend, last_issued=None):
+def gu_chain(c, rw, rs, pend, last_issued=None, ahead=None):
     """The super-row's two accumulators a column tile: 20 chunks chained in ascending K, ``GU_WINDOW``
     chunks of weights in flight (``pend``: the first window, issued already). ``last_issued()`` runs once the
-    last chunk's loads are out."""
+    last chunk's loads are out. ``ahead``: the ``moe_down.task_source`` of the wave's next task; the window goes on
+    into it, and its first ``GU_WINDOW`` chunks are returned with the accumulators."""
     NCT, lane, xi = c.NCT, c.lane, c.xi
     L = moe_lds(c)
     m, h = lane % 16, lane // 16
@@ -179,13 +186,16 @@ def gu_chain(c, rw, rs, pend, last_issued=None):
     accs = [
         [fx.Vector.filled(8, 0.0, fx.Float32) for _ in range(NCT)] for _ in range(2)
     ]
-    pend = list(pend)
+    pend, win = list(pend), []
     rocdl.sched_barrier(0)
     for kc in range(X_CHUNKS):
         if kc + GU_WINDOW < X_CHUNKS:
             pend.append(gu_issue(c, rw, rs, kc + GU_WINDOW))
             if kc + GU_WINDOW == X_CHUNKS - 1 and last_issued is not None:
                 last_issued()
+        elif ahead is not None:
+            at = kc + GU_WINDOW - X_CHUNKS
+            win.append(moe_down.chunk_issue(ahead, gu_lane_off(c), at))
         a, sa = pend[kc]
         sb = fx.ptr_load(xs + (kc * XS_STRIDE + lane))
         for ct in range(NCT):
@@ -195,7 +205,7 @@ def gu_chain(c, rw, rs, pend, last_issued=None):
             for t in range(2):
                 accs[t][ct] = wmma_a8w4(a[t], b, accs[t][ct], sa, sb, t, ct)
         rocdl.sched_barrier(0)
-    return accs
+    return accs if ahead is None else (accs, win)
 
 
 def gu_ptrs(c, layer):
@@ -317,11 +327,84 @@ def down_early(c, layer, ntask, pos, ws, off):
     return moe_down.rank_issue(c, layer, 0, least, ws, off)
 
 
+def busy_waves(ntask, pos):
+    """Waves of the CTA at position ``pos`` with a block task among ``ntask`` of a round's (wave-uniform)."""
+    n = uniform((ntask - pos + (POSITIONS - 1)) // POSITIONS)
+    return 2 * fx.min(fx.max(n, fx.Int32(0)), fx.Int32(PAIRS))
+
+
+def gu_source(c, layer, e, sr):
+    """Super-row ``sr`` of expert ``e``'s w13 as a ``moe_down.task_source``."""
+    pw, ps = gu_ptrs(c, layer)[:2]
+    w13 = pw + fx.Int64(e) * GU_BYTES + fx.Int64(sr) * (2 * TILE_WORDS * 4)
+    s13 = ps + fx.Int64(e) * GU_SBYTES + fx.Int64(sr) * (SR_SWORDS * 4)
+    return w13, w13 + TILE_WORDS * 4, s13, fx.Int64(0xFFFFFFFF)
+
+
+@flyc.jit
+def gate_up_ahead(c, layer, un, ntask, pos, first, again, pend):
+    """The block tasks of a CTA (``first`` = (live, expert, block, resources) of round 0's, its first window
+    ``pend`` in flight; ``again`` = (live, expert, block) of round 1's, None where a step has one round) with every
+    wave's first two down tasks issued behind them. Returns their chunks (``moe_down.chunk_issue``).
+
+    Each wave takes the barrier of ``gu_finish`` once a round. The other waits (``lds_wait``) end: they are for
+    waves of this CTA that count before the next barrier, with no wait of their own on the way."""
+    off = gu_lane_off(c)
+    ns = un[3] + 1
+    _, which = gu_wave_map(c)
+    live, e, blk, rw, rs = first
+    downs = [
+        moe_down.task_source(c, layer, ns, r, lambda s: slot_expert(c, un, s))
+        for r in range(moe_down.TASKS_AHEAD)
+    ]
+    nxt = downs[0]  # what the window of round 0 goes on into
+    if const_expr(again is not None):
+        more, e1, blk1 = again
+        gu1 = gu_source(c, layer, e1, 2 * blk1 + which)
+        nxt = tuple(more.select(a, b) for a, b in zip(gu1, nxt))
+    todo = [(d, kc) for d in downs for kc in range(moe_down.KCH)][GU_WINDOW:]
+    issued, out = last_issued_at(c), mid_out_at(c)
+    own = busy_waves(ntask, pos)
+    counted = lambda: count_wave(c, issued)  # noqa: E731
+    win, rest = moe_down.no_chunks(GU_WINDOW), moe_down.no_chunks(len(todo))
+    if live:
+        rks = row_ranks(c, e)
+        accs, win = gu_chain(c, rw, rs, pend, counted, nxt)
+        s4_stamp(c, 11, WAVES - 1)
+        gu_finish(c, layer, accs, rks, blk, which, 0)
+        s4_stamp(c, 12, WAVES - 1)
+        count_wave(c, out)
+    else:
+        moe_down.lds_wait(c, issued, own)
+        win = [moe_down.chunk_issue(nxt, off, kc) for kc in range(GU_WINDOW)]
+        c.barrier()
+    if const_expr(again is None):
+        moe_down.lds_wait(c, out, own)
+        rest = [moe_down.chunk_issue(d, off, kc) for d, kc in todo]
+    else:
+        every = own + busy_waves(ntask - PAIRS * POSITIONS, pos)
+        if more:
+            rks = row_ranks(c, e1)
+            rw1, rs1 = gu_rsrc(c, layer, e1, 2 * blk1 + which)
+            accs, win = gu_chain(c, rw1, rs1, win, counted, downs[0])
+            gu_finish(c, layer, accs, rks, blk1, which, 1)
+            count_wave(c, out)
+            moe_down.lds_wait(c, out, every)
+            rest = [moe_down.chunk_issue(d, off, kc) for d, kc in todo]
+        else:
+            # behind the first round's records and the second round's weights, ahead of its records
+            moe_down.lds_wait(c, out, own)
+            moe_down.lds_wait(c, issued, every)
+            rest = [moe_down.chunk_issue(d, off, kc) for d, kc in todo]
+            c.barrier()
+    return win + rest
+
+
 @flyc.jit
 def stage_gate_up(c, layer):
     """Every CTA: ``route_ids``, then this CTA's block tasks in rounds of up to 8 (a pair of waves each). The
     first window of round 0's weights goes out before the route tables are built. With ``moe_down.whole_tiles``
-    the waves take their down weights along (``moe_state``: "down")."""
+    and ``moe_down.brings_tasks`` the waves take their down weights along (``moe_state``: "down")."""
     moe_state(c).pop(
         "gu_off", None
     )  # taken inside this layer: another layer's do not dominate it
@@ -351,31 +434,43 @@ def stage_gate_up(c, layer):
     tables(c, un)
     all_rank_weights(c, keys)
     s4_stamp(c, 5)
-    early = moe_down.whole_tiles(S)
-    ws, off = moe_down.no_weights(S), moe_down.lane_off(c)
-    if live:
-        rks = row_ranks(c, e)
-        counted = (lambda: count_wave(c, last_issued_at(c))) if early else None
-        accs = gu_chain(c, rw, rs, pend, counted)
-        s4_stamp(c, 11, WAVES - 1)
-        gu_finish(c, layer, accs, rks, blk, which, 0)
-        s4_stamp(c, 12, WAVES - 1)
-        if const_expr(early):
-            count_wave(c, mid_out_at(c))
-            most = moe_down.tile_split(S)[2]
-            ws = moe_down.rank_issue(c, layer, 0, most, ws, off)
+    nrounds = -(-max_slots(S) * GU_BLOCKS // (PAIRS * POSITIONS))
+    if const_expr(moe_down.brings_tasks(S)):
+        again = None
+        if const_expr(nrounds > 1):
+            assert nrounds == 2, S
+            i1 = uniform((PAIRS + pair) * POSITIONS + pos)
+            again = (i1 < ntask, *task(i1))
+        first = (live, e, blk, rw, rs)
+        moe_state(c)[("down", layer)] = gate_up_ahead(
+            c, layer, un, ntask, pos, first, again, pend
+        )
     else:
+        early = moe_down.whole_tiles(S)
+        ws, off = moe_down.no_weights(S), moe_down.lane_off(c)
+        if live:
+            rks = row_ranks(c, e)
+            counted = (lambda: count_wave(c, last_issued_at(c))) if early else None
+            accs = gu_chain(c, rw, rs, pend, counted)
+            s4_stamp(c, 11, WAVES - 1)
+            gu_finish(c, layer, accs, rks, blk, which, 0)
+            s4_stamp(c, 12, WAVES - 1)
+            if const_expr(early):
+                count_wave(c, mid_out_at(c))
+                most = moe_down.tile_split(S)[2]
+                ws = moe_down.rank_issue(c, layer, 0, most, ws, off)
+        else:
+            if const_expr(early):
+                ws = down_early(c, layer, ntask, pos, ws, off)
+            else:
+                barrier()
         if const_expr(early):
-            ws = down_early(c, layer, ntask, pos, ws, off)
-        else:
-            barrier()
-    if const_expr(early):
-        moe_state(c)[("down", layer)] = ws
-    for r in range_constexpr(1, -(-max_slots(S) * GU_BLOCKS // (PAIRS * POSITIONS))):
-        i = uniform((r * PAIRS + pair) * POSITIONS + pos)
-        if i < ntask:
-            gu_task(c, layer, *task(i), which, r % 2)
-        else:
-            barrier()
+            moe_state(c)[("down", layer)] = ws
+        for r in range_constexpr(1, nrounds):
+            i = uniform((r * PAIRS + pair) * POSITIONS + pos)
+            if i < ntask:
+                gu_task(c, layer, *task(i), which, r % 2)
+            else:
+                barrier()
     s4_stamp(c, 6)
     ranks(c)
