@@ -191,11 +191,10 @@ def mstore(mb, nbytes, i, words, live):
     mb.c.store(mb.region, V(at // 2), words[0], words[1], live)
 
 
-def gate(c, mb, pair, who):
-    """``proj._gate``."""
-    at, who = vec(pair).a, vec(who).a
-    if (mb.region.tag[at[who]] != c.tag).any():
-        raise Pending
+def poll_wave(c, specs):
+    """``mix._poll_wave``."""
+    assert len(specs[-1]) == 3, "the last spec is one that every lane needs"
+    return c.poll(specs)
 
 
 class Cta:

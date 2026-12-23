@@ -136,6 +136,7 @@ from ..base import (
     xred,
 )
 from ..config import GDN_HV, GDN_VAL_DIM, HC, HC_DIM, HIDDEN
+from .mix import _poll_wave
 
 __all__ = [
     "IP_PLACES",
@@ -1046,7 +1047,8 @@ def _code_rounds(S, row_codes, nsw, five):
         for j in js:
             t, i = own[j % period]
             t = t + (j // period) * rows
-            out.append((None if (j + 1) * many <= total else t < S, t, i))
+            all_have = (j + 1) * (many if j < n else few) <= total
+            out.append((None if all_have else t < S, t, i))
         return out
 
     return list(range(n)), list(range(n, n5)), at
@@ -1061,39 +1063,59 @@ def _stage_codes(c, x, row_codes, code, scale, sw, nsw, act, five=None):
     barrier, at the end, and the waves with the weights wait for that one only.
 
     Staging wave ``sw`` of ``nsw`` (or 8 / 6 under ``five``: ``_code_rounds``), two pairs a
-    load; of the first wave, thread t also takes row t's scale. A wave waits at the gate
-    first, as in ``_stage_cols``."""
+    load.
+
+    **What is read twice.** All CTAs read all rows, 21 .. 31 MB at S = 16: 2 .. 3 us of the
+    L2's bandwidth, so reading them again costs as much as the codes save. Therefore
+
+    * a wave first waits, with a pair a lane, for ``GATE_LANES`` samples of the codes, evenly
+      over the rows (requests and QSA rounds finish apart; a row's codes appear together,
+      once its max is known). The first wave's other lanes take the rows' scales in the same
+      poll. Only that wave does: the scales are one cache line, which every CTA reads;
+    * it then loads again only the pairs that were missing (``_poll_wave``). ``c.poll`` loads
+      a thread's whole batch again for one late pair.
+
+    A staging wave publishes nothing and the CTA's barrier needs every scale and every code
+    in any case, so the order of these waits cannot deadlock."""
     S = c.S
     act_off, stride = act
     rounds, more, at = _code_rounds(S, row_codes, nsw, five)
-    assert S <= WAVE and act_off % 2 == 0 and stride % 2 == 0, act  # 8-byte stores
+    assert S <= WAVE - GATE_LANES and act_off % 2 == 0 and stride % 2 == 0, act
     sidx = sw * WAVE + c.lane
+    row = c.lane  # whose scale the thread takes
     if const_expr(GATE_LANES > 0):
         every = WAVE // GATE_LANES
+        k = c.lane // every
+        sample = c.lane % every == 0
+        row = c.lane - k - 1  # (of the lanes without a sample: 0, 1, ..)
         ns = (IP_SLOTS if nsw is None else nsw) * GATE_LANES
         step = row_codes // ns
-        g = sw * GATE_LANES + c.lane // every
-        i = ((g + c.bid) % ns) * step + (c.bid * 7) % step
-        _gate(c, x, code(g % S, i), c.lane % every == 0)
-        _mark(c, TL_GATE, sidx == 0)
+        i = ((sw * GATE_LANES + k + c.bid) % ns) * step + (c.bid * 7) % step
+        pair = sample.select(
+            code((k * S // GATE_LANES + sw) % S, i), scale(fx.min(row, S - 1))
+        )
+        mine = ~sample & (sidx < WAVE) & (row < S)
+        got = c.poll([(x, pair, 1, sample | mine)])[0][0]
+    else:
+        mine = sidx < S
+        got = c.poll([(x, scale(fx.min(row, S - 1)), 1, mine)])[0][0]
+    if mine:
+        fx.ptr_store(got.bitcast(fx.Float32), c.xs + (c.M.ASC + row))
+    _mark(c, TL_GATE, sidx == 0)
 
     def take(js, first):
-        """The loads of the rounds ``js`` (and, ``first``, the scales) -> LDS."""
-        for b0 in range_constexpr(0, len(js), STAGE_BATCH - 1):
-            its = at(fresh(sidx), js[b0 : b0 + STAGE_BATCH - 1])
-            # the scales first: a lane that waits re-polls its last spec, which every lane has
+        """The loads of the rounds ``js`` -> LDS."""
+        for b0 in range_constexpr(0, len(js), STAGE_BATCH):
+            its = at(fresh(sidx), js[b0 : b0 + STAGE_BATCH])
+            # (``_poll_wave``: the last one is a load that every lane has)
+            its = sorted(its, key=lambda it: it[0] is None)
             specs = []
-            if const_expr(first and b0 == 0):
-                specs.append((x, scale(fx.min(sidx, S - 1)), 1, sidx < S))
             for ok, t, i in its:
                 spec = (x, code(t, i), 2)
                 specs.append(spec if ok is None else spec + (ok,))
-            got = c.poll(specs, batch=STAGE_BATCH)
+            got = _poll_wave(c, specs)
             if const_expr(first and b0 == 0):
                 _mark(c, TL_POLLED, sidx == 0)
-                if sidx < S:
-                    fx.ptr_store(got[0][0].bitcast(fx.Float32), c.xs + (c.M.ASC + sidx))
-                got = got[1:]
             for k in range_constexpr(len(its)):
                 ok, t, i = its[k]
                 pair = fx.Vector.from_elements(got[k], fx.Int32)

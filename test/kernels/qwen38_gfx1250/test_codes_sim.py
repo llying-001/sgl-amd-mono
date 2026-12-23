@@ -54,7 +54,7 @@ def _staging(key, regions, M, name, args, want, stride, bids, nsw, five=None):
     """The staging waves of the CTAs ``bids`` (+ the check of what they left in LDS).
     ``five``: they are in_proj's, 6 or 8."""
     names = ["_code_rounds", "_stage_codes"]
-    P = LS.load(PJ, names, _gate=LS.gate, **LS.kernel_math())
+    P = LS.load(PJ, names, _poll_wave=LS.poll_wave, **LS.kernel_math())
     deal = (nsw,) if five is None else (None,)
     five = five if five is None else LS.V(five)
     S = key.nreq * key.ntok
@@ -295,6 +295,46 @@ def test_out_proj_staging_reads_every_code_once(nsw):
     assert LS.run_waves(waves, regions.values()) == 1
     for check in checks:
         check()
+
+
+@pytest.mark.parametrize("name", ["og", "a.mixx"])
+@pytest.mark.parametrize("R", [2, 3, 4])
+def test_what_a_staging_wave_waits_for_first(R, name):
+    """Before a wave reads its codes it waits for one of every request, and of either round of
+    the QSA merge (rows 0 .. 7, 8 ..); the scales, one cache line, only the first wave reads."""
+    S, og = 4 * R, name == "og"
+    key = MonoBuild(plan="gdn", nreq=R, ntok=4, og_codes=True, mixx_codes=True)
+    M, regions = LY.lds_map(S), _regions(key, name)
+    P = LS.load(PJ, ["_code_rounds", "_stage_codes"], _poll_wave=LS.poll_wave, **LS.kernel_math())  # fmt: skip
+    n = LY.OG_CODES if og else LY.MIXX_CODES
+    code = LY.og_code if og else LY.mixx_code
+    scale = (lambda t: LY.og_scale(S, t)) if og else (lambda t: LY.mixx_scale(S, t))
+    row_of = {int(code(t, i)): t for t in range(S) for i in range(n)}
+    row_of |= {int(scale(t)): ("scale", t) for t in range(S)}
+    # (staging waves, the stage's ``nsw``, ``five``)
+    deals = [(8, None, False), (6, None, True), (5, 5, None), (10, 10, None)]
+    if og:
+        deals = [(4, 4, None), (8, 8, None), (12, 12, None)]
+    for (nsw, *deal), bid in [(d, b) for d in deals for b in (0, 1, 77, 255)]:
+        five = deal[1] if deal[1] is None else LS.V(deal[1])
+        for sw in range(nsw):
+            c = LS.Ctx(key, M, regions, _lds(M), bid, sw)
+            first = []
+
+            def poll(specs, c=c, first=first):
+                ((_, i, words, on),) = specs
+                assert words == 1
+                first += [row_of[int(p)] for p in LS.vec(i).a[LS.vec(on).a]]
+                raise LS.Pending
+
+            c.poll = poll
+            with pytest.raises(LS.Pending):
+                P._stage_codes(c, c.mb(0, name), n, code, scale, sw, deal[0], (M.ACT, LY.act_stride8(4 * n)), five)  # fmt: skip
+            rows = [t for t in first if not isinstance(t, tuple)]
+            assert {t // 4 for t in rows} == set(range(R)) and len(rows) == 4
+            assert {t // 8 for t in rows} == {t // 8 for t in range(S)}
+            scales = sorted(t[1] for t in first if isinstance(t, tuple))
+            assert scales == (list(range(S)) if sw == 0 else [])
 
 
 def test_the_model_sees_a_deadlock_and_a_second_writer():
