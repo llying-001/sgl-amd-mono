@@ -747,7 +747,7 @@ OUT_HOLD = 40
 
 
 @flyc.jit
-def _stage_cols(c, x, K, sw, nsw, five, act, amx, parts):
+def _stage_cols(c, x, K, sw, nsw, five, act, amx, parts, ahead=None):
     """The staging waves of a GEMM (the CTA's waves without weights: their polls
     return as the activation lands, not behind weight loads): LDS FP8 rows [S][K] at
     ``act`` = (word offset, row stride) := SGLang's per-token dynamic FP8
@@ -771,7 +771,11 @@ def _stage_cols(c, x, K, sw, nsw, five, act, amx, parts):
     * parts + j``, j < ``parts``): the scales from them, then one pass.
 
     Before its first poll a wave waits at the gate (``GATE_LANES``; module
-    docstring). ``NB_STAGE`` LDS barriers, the last one after the rows are stored."""
+    docstring). ``NB_STAGE`` LDS barriers, the last one after the rows are stored.
+
+    ``ahead(c, i, n)``: loads that thread ``i`` of the ``n`` staging threads issues with
+    its last poll back, so that they never queue in front of the activation. What it
+    returns is returned: the caller waits for it where the wave has nothing to do."""
     S = c.S
     nq = K // 4  # 4-element columns a row
     known = amx is not None
@@ -922,12 +926,19 @@ def _stage_cols(c, x, K, sw, nsw, five, act, amx, parts):
         inv = [e.bitcast(fx.Float32) for e in _wave_words(c, c.M.AINV, S)]
     else:  # loaded where used: 32 more registers would spill
         inv = _Lazy(lambda t: _wave_words(c, c.M.AINV + t, 1)[0].bitcast(fx.Float32))
+    early = []
+    if const_expr(ahead is not None):
+        # here, with the scales in registers: a masked region (the maxima, the scales) or a
+        # descriptor's registers used again would first wait for the loads' translation (XCNT)
+        assert hold, "a second poll would wait behind the loads ahead"
+        early = ahead(c, sidx, nsw * WAVE)
     pass2(rounds, got, inv)
     if const_expr(len(more) > 0):
         if five:
             pass2(more, gx, inv)
     _mark(c, TL_QUANT, sidx == 0)
     c.barrier()
+    return early
 
 
 @flyc.jit
@@ -960,13 +971,14 @@ def _tile_wave(
 
 
 @flyc.jit
-def _gemm_rows(c, x, seg, slot_tile, five, mbx, row_pairs, sk, relay):
+def _gemm_rows(c, x, seg, slot_tile, five, mbx, row_pairs, sk, relay, ahead=None):
     """The K = 2560 row-tile GEMM of in_proj / qsa_proj. Wave ``w``: slot ``w % 8``,
     K half ``w // 8``. Slots 0 .. 3 (and 4 on a CTA with a fifth tile: the CTA-uniform
     ``five``) are tile slots: their two waves hold the tile's weights and relay it.
     The other waves stage the activation. ``seg(rg)`` -> (weight address, scale
     address, tile in that weight, tiles of the descriptor); ``slot_tile(slot)`` ->
-    (row tile, live): a dead tile slot reads zeros without traffic."""
+    (row tile, live): a dead tile slot reads zeros without traffic. ``ahead``:
+    ``_stage_cols``."""
     ks = IP_KS
     slot = c.wave % IP_SLOTS
     part = c.wave // IP_SLOTS
@@ -994,15 +1006,18 @@ def _gemm_rows(c, x, seg, slot_tile, five, mbx, row_pairs, sk, relay):
         )
     else:
         sw = (slot - n0) + (IP_SLOTS - n0) * part
-        _stage_cols(c, x, HIDDEN, sw, 2 * (IP_SLOTS - n0), five, act, None, 0)
+        nsw = 2 * (IP_SLOTS - n0)
+        early = _stage_cols(c, x, HIDDEN, sw, nsw, five, act, None, 0, ahead)
         for _ in range_constexpr(
             _kbarriers(sk, ks, relay) + 1
         ):  # + 1: _tile_wave's last
             c.barrier()
+        for v in early:  # the wave's last act: no barrier of the GEMM waits for them
+            _pin(v)
 
 
 # ====================================================================== in_proj
-def stage_in_proj(c, layer, place="hv", sk=None, relay=True, late=None):
+def stage_in_proj(c, layer, place="hv", sk=None, relay=True, late=None, ahead=None):
     """``ip`` [S][16480] := W8A8(packed in_proj, ``a.mixx``) (module docstring).
     ``place``: which tiles a die computes ("hv" / "kh" / "bid"). ``sk``: the K parts
     summed apart (default: aiter's, ``aiter_sk``). ``relay=False``: the waves of a
@@ -1014,7 +1029,10 @@ def stage_in_proj(c, layer, place="hv", sk=None, relay=True, late=None):
     up tasks publish it), and how many tiles each of them takes; their weights are
     not in flight before. The die's other CTAs take 5 tiles, and the die computes
     only what it then has room for: the other die (5 tiles a CTA) takes the rest
-    (``_ip_split``; at most 640 tiles a die)."""
+    (``_ip_split``; at most 640 tiles a die).
+
+    ``ahead(c, i, n)``: loads for the stage after this one, issued by the staging waves
+    behind their last poll (``_stage_cols``)."""
     sk = aiter_sk("in_proj", c.S) if sk is None else sk
     assert place in IP_PLACES, place
     late = _ip_late(late)
@@ -1037,6 +1055,7 @@ def stage_in_proj(c, layer, place="hv", sk=None, relay=True, late=None):
         LY.IP_ROWS // 2,
         sk,
         relay,
+        ahead,
     )
 
 

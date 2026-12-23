@@ -24,6 +24,7 @@ guard (``common/guard.py``): past its deadline it stops the launch, so no step r
 on with words that never arrived.
 """
 
+from functools import partial
 from typing import NamedTuple, Optional
 
 import flydsl.compiler as flyc
@@ -40,7 +41,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from . import layout as LY
 from .base import make_ctx
 from .config import MonoBuild
-from .stages.gdn_core import stage_core, units_per_cta
+from .stages.gdn_core import core_ahead, stage_core, units_per_cta
 from .stages.mix import (
     UP_TASKS,
     MixPlace,
@@ -175,6 +176,11 @@ def reuses_mtp_indices(key: MonoBuild) -> bool:
     return key.mtp_index_stride != 0 and key.ntok == 1
 
 
+def _core_ahead(layer: int, core: dict, c, i, n) -> list:
+    """``stage_in_proj``'s ``ahead``: what the CTA's core unit of ``layer`` reads."""
+    return core_ahead(c, layer, i, n, **core)
+
+
 def _streams(c, layer: int, h: str, ssq: str, parts: int = LY.NPART) -> tuple:
     """A residual-stream source of this launch's mailboxes."""
     return ("mb", c.mb(layer, h), "mb", c.mb(layer, ssq), parts)
@@ -215,13 +221,11 @@ def launch_steps(c, key: MonoBuild, over: tuple = ()):
         weights = (LY.P_HCM_DOWN, LY.P_HCM_UP, LY.P_HCM_INJ)
         ask_m = (mix_ahead, (li, "up", *weights), at.mix_m._asdict())
         if kind == "gdn":
-            yield (
-                f"{li}.in_proj",
-                stage_in_proj,
-                (li,),
-                {"place": at.in_proj, "late": at.ip_late},
-            )
             core = {"base": at.core, "mode": at.core_mode}
+            ip = {"place": at.in_proj, "late": at.ip_late}
+            if LY.state_early(S) and units_per_cta(R) == 1:
+                ip["ahead"] = partial(_core_ahead, li, core)
+            yield f"{li}.in_proj", stage_in_proj, (li,), ip
             yield f"{li}.core", stage_core, (li,), core, ask_m
         else:
             index = {"index": not reuse}

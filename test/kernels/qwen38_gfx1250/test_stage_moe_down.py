@@ -92,6 +92,7 @@ def test_every_down_task_has_one_wave_on_its_die(S):
 
 # ---- shares by rank
 def test_the_switch_covers_five_to_sixteen_rows(monkeypatch):
+    monkeypatch.setattr(LY, "STATE_EARLY", False)  # (another switch of the build)
     before = [
         (md.task_slots(20, S), md.down_rounds(S), md.down_nsl(S)) for S in range(5, 33)
     ]
