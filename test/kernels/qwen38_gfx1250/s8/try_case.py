@@ -18,7 +18,6 @@ import sys
 import time
 
 import torch
-
 from s8 import build as B
 from s8 import fixture as F
 from s8 import runner as RN

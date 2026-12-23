@@ -124,7 +124,6 @@ def main():
     args = ap.parse_args()
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-
     from s5 import shim
 
     if args.fit_route:
