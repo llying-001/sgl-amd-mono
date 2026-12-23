@@ -13,7 +13,7 @@ are NaN in the pools (they must come from ``kvnew``). ``og`` is compared with
 * SGLang's own ops on the same pools (``sparse_gqa_decode_splitk_triton`` +
   ``fused_sigmoid_mul``), within twice the bound (both round p, at other maxima),
 
-for S = 4 and 8 rows: a 100K context (512 blocks = 2048 tokens a row), contexts shorter
+for S = 4, 8, 12 and 16 rows: a 100K context (512 blocks = 2048 tokens a row), contexts shorter
 than a chunk, the four alignments of the step inside a block of 4 (in-step tokens in a
 selected block or in the tail), two requests of different lengths on pools past 4 GiB, pad
 requests; eager and from a CUDA graph (replayed with the same and with new inputs).
@@ -377,8 +377,8 @@ def test_code_has_no_spills_and_fits_the_registers():
 
 
 @needs_gpu
-@pytest.mark.parametrize("contexts", [[100000], [100000, 100000]], ids=["R1", "R2"])
-def test_latency_inside_a_graph_replay(contexts):
+@pytest.mark.parametrize("R", [1, 2, 3, 4], ids=lambda r: f"R{r}")
+def test_latency_inside_a_graph_replay(R):
     """Selection arrival -> the last og store, in-kernel clock, median of 30 replays. The
     budget at R = 1 is 6 us; the assertion only guards against a
     regression by a factor."""
@@ -389,7 +389,7 @@ def test_latency_inside_a_graph_replay(contexts):
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
 
-    cs = F.make_case(contexts)
+    cs = F.make_case([100000] * R)
     ref = F.refs(cs)
     F.poison_new_slots(cs)
     b = RN.Bound(cs, stamps=True)

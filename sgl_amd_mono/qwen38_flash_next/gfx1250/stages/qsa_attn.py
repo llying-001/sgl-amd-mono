@@ -49,11 +49,15 @@ Placement (die-aware, ``attn_task_cta`` / ``merge_task_cta`` are the host mirror
 row's 32 score tasks and 32 merge tasks sit on one cache die (a hand-off within a die
 takes less than half of one across). S <= 4: every die holds two rows, the score tasks on its
 slots [0, 64) and the merge tasks on [64, 128), so both run at once on all 256 CTAs.
-S > 4: every CTA takes a score task and a merge task of one row, in rounds of 8 rows, as
+S > 4: every CTA takes a score task and a merge task of one row, 8 rows a round, as
 one fused task (``_fused_task``: the merge task stages, takes its selection and loads V
 under the score task), run by ``stage_qsa_attn``; ``stage_qsa_merge`` then does nothing.
+S > 8: a CTA with a row in two rounds does both at once (``_pair_task``): the score tasks on
+8 waves each, one wait for the selections and one for the (m, l) pairs. What is left there is
+mostly the V loads, which a CTA issues no faster for two rows than one after the other.
 """
 
+import copy
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
@@ -163,7 +167,8 @@ TL_ATT, TL_MRG = 8, 16
 
 # ---------------------------------------------------------------- task maps
 def rounds(S: int) -> int:
-    """Rounds of (score task, merge task) a CTA runs: 8 rows a round."""
+    """Rounds of (score task, merge task) a CTA has: 8 rows a round (S > 8: ``_pair_task`` runs two
+    as one)."""
     return 1 if S <= 4 else -(-((S + 1) // 2) // 4)
 
 
@@ -485,10 +490,18 @@ def _merge_slot(c):
 def _attn_q(c, layer, t):
     """The row's 24 q rows, scaled and re-rounded, -> LDS (3072 pairs: 3 two-pair polls a
     thread); the selection count's LDS word is reset."""
-    xs, W0, tid = c.xs, c.M.W0, c.tid
     qmb = c.mb(layer, "q")
-    cps = [tid + i * THREADS for i in range(3)]
-    got = c.poll([(qmb, t * (QH * HD // 2) + 2 * cp, 2) for cp in cps])
+    cps = [c.tid + i * THREADS for i in range(3)]
+    _attn_q_store(c, cps, c.poll(_attn_q_specs(qmb, t, cps)))
+
+
+def _attn_q_specs(qmb, t, cps):
+    return [(qmb, t * (QH * HD // 2) + 2 * cp, 2) for cp in cps]
+
+
+@flyc.jit
+def _attn_q_store(c, cps, got):
+    xs, W0, tid = c.xs, c.M.W0, c.tid
     for i in range_constexpr(3):
         w = 2 * cps[i]
         words = fx.Vector.from_elements(
@@ -636,14 +649,11 @@ def _attn_task(c, layer, t, ck, hook):
 def _merge_pre(c, layer, rw, pk, lm, own_q):
     """What a merge task stages before the selection arrives: the KV head's 12 scaled q rows
     (``own_q``; a fused task uses the score task's), the local tokens' K rows and V^T."""
-    xs, xi, xb, W0 = c.xs, c.xi, c.xb, c.M.W0
-    tid = c.tid
-    L = c.L
-    t, req, pos0, tok_of, exbits = rw.t, rw.req, rw.pos0, rw.tok_of, rw.exbits
+    xs, xi, W0, tid = c.xs, c.xi, c.M.W0, c.tid
+    t = rw.t
     kvh, dt = pk // DTILES, pk % DTILES
-    fp8, nb = c.key.kv_fp8, LY.kv_bytes(c.key)
     kvnew = c.mb(layer, "kvnew")
-    rtt = rsrc(c.gptr(LY.G_RTT) + fx.Int64(req) * (c.key.rtt_stride * 4))
+    rtt = _rtt(c, rw.req)
     if const_expr(own_q):
         # 1536 pairs: 768 two-pair polls
         qmb = c.mb(layer, "q")
@@ -664,58 +674,103 @@ def _merge_pre(c, layer, rw, pk, lm, own_q):
             else:
                 if qok[i]:
                     fx.ptr_store(words, qa)
-    # ---- the local tokens' K rows (thread: token tid // 64, words 2 (tid % 64) ..) and V^T
-    # (threads < 128: token tid // 16, dim tid % 16 of the task's tile) -> LDS: this step's
-    # tokens from kvnew, earlier ones from the pool through req_to_token
-    li, e2 = tid // 64, tid % 64
-    qi = tok_of(li)
-    exists = ((exbits >> li) & 1) != 0
-    inb = exists & (qi >= pos0)
-    tb = (t - t % L) + fx.max(qi - pos0, fx.Int32(0))
-    kn = c.poll([(kvnew, tb * (KVH * HD) + kvh * (HD // 2) + 2 * e2, 2, inb)])[0]
-    ploc = fx.Int32(
-        bo.buffer_load(rtt, exists.select(qi, fx.Int32(0)), vec_width=1, dtype=T.i32)
-    )
-    ploc = (exists & (qi < pos0)).select(ploc, fx.Int32(0))
-    krow = _kv_row(c, layer, LY.P_KBUF, ploc, kvh * (HD * nb) + e2 * (4 * nb))
-    kc = _kv_quad(global_load(krow, 1)) if fp8 else fx.Vector(global_load(krow, 2))
-    k0 = exists.select(inb.select(kn[0], kc[0]), fx.Int32(0))
-    k1 = exists.select(inb.select(kn[1], kc[1]), fx.Int32(0))
+    # ---- the local tokens' K rows and V^T -> LDS
+    k = _local_k(c, kvnew, rw, kvh)
+    kn = c.poll([k.spec])[0]
+    _local_k_loc(rtt, rw, k)
+    _local_k_load(c, layer, kvh, k)
+    _local_k_store(c, lm, k, kn)
+    v = _local_v(c, kvnew, rw, kvh, dt)
+    vn = c.poll([v.spec])[0]
+    _local_v_loc(rtt, rw, v)
+    _local_v_load(c, layer, v)
+    _local_v_store(c, lm, v, vn)
+    if tid == 0:
+        fx.ptr_store(fx.Int32(-1), xi + (W0 + A_CNT))
+
+
+# The local tokens' K rows (thread: token tid // 64, words 2 (tid % 64) ..) and V^T (threads < 128:
+# token tid // 16, dim tid % 16 of the task's tile) -> LDS: this step's tokens from kvnew (``spec``,
+# polled by the caller), earlier ones from the pool through req_to_token (``_loc``, then ``_load``).
+def _rtt(c, req):
+    return rsrc(c.gptr(LY.G_RTT) + fx.Int64(req) * (c.key.rtt_stride * 4))
+
+
+def _local_k(c, kvnew, rw, kvh):
+    k = SimpleNamespace(li=c.tid // 64, e2=c.tid % 64)
+    k.qi = rw.tok_of(k.li)
+    k.exists = ((rw.exbits >> k.li) & 1) != 0
+    k.inb = k.exists & (k.qi >= rw.pos0)
+    tb = (rw.t - rw.t % c.L) + fx.max(k.qi - rw.pos0, fx.Int32(0))
+    k.spec = (kvnew, tb * (KVH * HD) + kvh * (HD // 2) + 2 * k.e2, 2, k.inb)
+    return k
+
+
+def _local_k_loc(rtt, rw, k):
+    qi = k.exists.select(k.qi, fx.Int32(0))
+    ploc = fx.Int32(bo.buffer_load(rtt, qi, vec_width=1, dtype=T.i32))
+    k.loc = (k.exists & (k.qi < rw.pos0)).select(ploc, fx.Int32(0))
+
+
+def _local_k_load(c, layer, kvh, k):
+    nb = LY.kv_bytes(c.key)
+    krow = _kv_row(c, layer, LY.P_KBUF, k.loc, kvh * (HD * nb) + k.e2 * (4 * nb))
+    k.pool = global_load(krow, 1) if c.key.kv_fp8 else fx.Vector(global_load(krow, 2))
+
+
+@flyc.jit
+def _local_k_store(c, lm, k, kn):
+    xi, W0, tid = c.xi, c.M.W0, c.tid
+    kc = _kv_quad(k.pool) if c.key.kv_fp8 else k.pool
+    k0 = k.exists.select(k.inb.select(kn[0], kc[0]), fx.Int32(0))
+    k1 = k.exists.select(k.inb.select(kn[1], kc[1]), fx.Int32(0))
     fx.ptr_store(
         fx.Vector.from_elements([k0, k1], fx.Int32),
-        xi + (W0 + lm.KL + li * QS + 2 * e2),
+        xi + (W0 + lm.KL + k.li * QS + 2 * k.e2),
     )
     if tid < 64:
         fx.ptr_store(
             fx.Vector.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32),
-            xi + (W0 + lm.KL + NLOC * QS + 2 * e2),
+            xi + (W0 + lm.KL + NLOC * QS + 2 * k.e2),
         )
-    vi, vd = tid // 16, tid % 16
-    vq = tok_of(fx.min(vi, NLOC - 1))
-    vex = (tid < NLOC * 16) & (((exbits >> fx.min(vi, NLOC - 1)) & 1) != 0)
-    vinb = vex & (vq >= pos0)
-    vtb = (t - t % L) + fx.max(vq - pos0, fx.Int32(0))
-    vword = kvh * (HD // 2) + dt * 8 + vd // 2
-    vn = c.poll([(kvnew, vtb * (KVH * HD) + KVH * HD // 2 + vword, 1, vinb)])[0][0]
-    vloc = fx.Int32(
-        bo.buffer_load(rtt, vex.select(vq, fx.Int32(0)), vec_width=1, dtype=T.i32)
-    )
-    vloc = (vex & (vq < pos0)).select(vloc, fx.Int32(0))
-    if const_expr(fp8):
-        vrow = _kv_row(c, layer, LY.P_VBUF, vloc, (vword // 2) * 4)
-        two = _kv_quad(global_load(vrow, 1))
-        vc = (vword % 2 == 0).select(two[0], two[1])
+
+
+def _local_v(c, kvnew, rw, kvh, dt):
+    v = SimpleNamespace(vi=c.tid // 16, vd=c.tid % 16)
+    v.q = rw.tok_of(fx.min(v.vi, NLOC - 1))
+    v.ex = (c.tid < NLOC * 16) & (((rw.exbits >> fx.min(v.vi, NLOC - 1)) & 1) != 0)
+    v.inb = v.ex & (v.q >= rw.pos0)
+    vtb = (rw.t - rw.t % c.L) + fx.max(v.q - rw.pos0, fx.Int32(0))
+    v.word = kvh * (HD // 2) + dt * 8 + v.vd // 2
+    v.spec = (kvnew, vtb * (KVH * HD) + KVH * HD // 2 + v.word, 1, v.inb)
+    return v
+
+
+def _local_v_loc(rtt, rw, v):
+    vq = v.ex.select(v.q, fx.Int32(0))
+    vloc = fx.Int32(bo.buffer_load(rtt, vq, vec_width=1, dtype=T.i32))
+    v.loc = (v.ex & (v.q < rw.pos0)).select(vloc, fx.Int32(0))
+
+
+def _local_v_load(c, layer, v):
+    off = (v.word // 2) * 4 if c.key.kv_fp8 else v.word * 4
+    v.pool = global_load(_kv_row(c, layer, LY.P_VBUF, v.loc, off), 1)
+
+
+@flyc.jit
+def _local_v_store(c, lm, v, vn):
+    if const_expr(c.key.kv_fp8):
+        two = _kv_quad(v.pool)
+        vc = (v.word % 2 == 0).select(two[0], two[1])
     else:
-        vc = fx.Int32(global_load(_kv_row(c, layer, LY.P_VBUF, vloc, vword * 4), 1))
-    vw = vex.select(vinb.select(vn, vc), fx.Int32(0))
-    vw = (vd % 2 == 0).select(vw, vw >> 16)
-    if tid < NLOC * 16:
+        vc = fx.Int32(v.pool)
+    vw = v.ex.select(v.inb.select(vn[0], vc), fx.Int32(0))
+    vw = (v.vd % 2 == 0).select(vw, vw >> 16)
+    if c.tid < NLOC * 16:
         fx.ptr_store(
             fx.Vector.from_elements([vw], fx.Int32).bitcast(fx.BFloat16)[0],
-            xb + ((W0 + lm.VT) * 2 + vd * NLOC + vi),
+            c.xb + ((c.M.W0 + lm.VT) * 2 + v.vd * NLOC + v.vi),
         )
-    if tid == 0:
-        fx.ptr_store(fx.Int32(-1), xi + (W0 + A_CNT))
 
 
 @flyc.jit
@@ -781,13 +836,23 @@ def _merge_v(c, layer, pk, lm):
 
 @flyc.jit
 def _merge_local(c, layer, rw, pk, lm, qb):
-    """One wave, once every wave's ``_merge_tokens`` is behind a barrier: the local chunk
-    (scores, softmax, P V unscaled -> partial WAVES, (m, l) -> chunk NCHUNK of the table) and
-    the sigmoid of the task's gate logits -> LDS. ``qb``: LDS word of the KV head's q rows."""
+    """One wave, once every wave's ``_merge_tokens`` is behind a barrier: the local chunk and the
+    sigmoid of the task's gate logits -> LDS."""
+    xs, W0, lane = c.xs, c.M.W0, c.lane
+    kvh, dt = pk // DTILES, pk % DTILES
+    _merge_chunk(c, rw, lm, qb)
+    qp = c.mb(layer, "qp")
+    gw = c.poll([_gate_spec(c, qp, rw.t, kvh, dt, v) for v in range(8)])
+    sg = [_gate(c, gw[v]) for v in range(8)]
+    fx.ptr_store(fx.Vector.from_elements(sg, fx.Float32), xs + (W0 + lm.GT + lane * 8))
+
+
+@flyc.jit
+def _merge_chunk(c, rw, lm, qb):
+    """The local chunk (scores, softmax, P V unscaled -> partial WAVES, (m, l) -> chunk NCHUNK of
+    the table). ``qb``: LDS word of the KV head's q rows."""
     xs, xi, W0 = c.xs, c.xi, c.M.W0
     lane, m, h = c.lane, c.m, c.h
-    t = rw.t
-    kvh, dt = pk // DTILES, pk % DTILES
     straddle = fx.ptr_load(xi + (W0 + lm.FLG))
     for w in range_constexpr(1, WAVES):
         straddle = straddle | fx.ptr_load(xi + (W0 + lm.FLG + w))
@@ -828,18 +893,18 @@ def _merge_local(c, layer, rw, pk, lm, qb):
             (m < HPK).select(ll, fx.Float32(0.0)),
             xs + (W0 + lm.ML + NCHUNK * 32 + 16 + m),
         )
-    # sigmoid of the output gate logits of this lane's 8 outputs (head kvh * 12 + 8 h + v, dim 16 dt + m)
-    qp = c.mb(layer, "qp")
-    gw = c.poll(
-        [(qp, t * (LY.QP_ROWS // 2) + ((kvh * HPK + 8 * h + v) * 512 + HD + dt * 16 + m) // 2, 1, 8 * h + v < HPK)
-         for v in range(8)]
-    )  # fmt: skip
-    sg = []
-    for v in range_constexpr(8):
-        glo, ghi = bf2_f32(gw[v][0])
-        g = (m % 2 == 0).select(glo, ghi)
-        sg.append(fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(g * -LOG2E)))
-    fx.ptr_store(fx.Vector.from_elements(sg, fx.Float32), xs + (W0 + lm.GT + lane * 8))
+
+
+def _gate_spec(c, qp, t, kvh, dt, v):
+    """The output gate logit of head kvh * 12 + 8 h + v, dim 16 dt + m of a merge task."""
+    h, m = c.h, c.m
+    return qp, t * (LY.QP_ROWS // 2) + ((kvh * HPK + 8 * h + v) * 512 + HD + dt * 16 + m) // 2, 1, 8 * h + v < HPK  # fmt: skip
+
+
+def _gate(c, got):
+    glo, ghi = bf2_f32(got[0])
+    g = (c.m % 2 == 0).select(glo, ghi)
+    return fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(g * -LOG2E))
 
 
 @flyc.jit
@@ -847,34 +912,61 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
     """From the chunks' (m, l) pairs to ``og``: P of the wave's two chunks, O = P V scaled to
     the row's max, the waves' partials met in LDS, the division, the gate, ``og`` and the
     task's max |og|. ``vt``: the wave's V^T in flight (``_merge_v``)."""
-    xs, W0 = c.xs, c.M.W0
-    lane, wave, m, h = c.lane, c.wave, c.m, c.h
     t = rw.t
     kvh, dt = pk // DTILES, pk % DTILES
     part = c.mb(layer, "part")
-    # ---- the wave's two chunks: (m, l) of the KV head's 12 heads (lane = chunk * 16 + head) -> the table
-    ci, hd = lane // 16, lane % 16
-    # the row's P words of (chunk 2 w, the KV head)
-    prow = t * PART_ROW + (2 * wave * QH + kvh * HPK) * P_HEAD
+    p = _part_at(c, part, t, kvh)
+    ml = c.poll([p.ml])[0]
+    _ml_store(c, lm, p, ml)
+    if const_expr(hook is not None):
+        hook(c, 2)
+    pa = _load_p(c, rsrc(part), p)
+    c.barrier()
+    _row_max(c, lm)
+    c.barrier()
+    if const_expr(hook is not None):
+        hook(c, 3)
+    _pv(c, lm, pa, vt)
+    if const_expr(hook is not None):
+        hook(c, 5)
+    c.barrier()
+    if const_expr(hook is not None):
+        hook(c, 6)
+    _og(c, layer, t, kvh, dt, lm, hook)
+    c.barrier()
+    _og_amax(c, layer, t, pk, lm)
+    if const_expr(hook is not None):
+        hook(c, 4)
+
+
+def _part_at(c, part, t, kvh):
+    """Where the wave's two chunks of row t are in ``part``: ``prow``, the first word of the KV head's P;
+    ``ml``, the poll of their (m, l) (lane = chunk ``ci`` * 16 + head ``hd``, the KV head's 12)."""
+    ci, hd = c.lane // 16, c.lane % 16
+    prow = t * PART_ROW + (2 * c.wave * QH + kvh * HPK) * P_HEAD
     mlp = (
         t * (PART_ROW // 2)
         + P_WORDS // 2
-        + ((2 * wave + ci) * QH + kvh * HPK + fx.min(hd, HPK - 1)) * 2
+        + ((2 * c.wave + ci) * QH + kvh * HPK + fx.min(hd, HPK - 1)) * 2
     )
-    ml = c.poll([(part, mlp, 2, hd < HPK)])[0]
-    mlt = xs + (W0 + lm.ML + (2 * wave + ci) * 32 + hd)
-    fx.ptr_store((hd < HPK).select(ml[0].bitcast(fx.Float32), fx.Float32(NEG)), mlt)
+    return SimpleNamespace(ci=ci, hd=hd, prow=prow, ml=(part, mlp, 2, hd < HPK))
+
+
+def _ml_store(c, lm, p, ml):
+    """The polled (m, l) of the wave's two chunks -> the row's table."""
+    mlt = c.xs + (c.M.W0 + lm.ML + (2 * c.wave + p.ci) * 32 + p.hd)
+    fx.ptr_store((p.hd < HPK).select(ml[0].bitcast(fx.Float32), fx.Float32(NEG)), mlt)
     fx.ptr_store(
-        (hd < HPK).select(ml[1].bitcast(fx.Float32), fx.Float32(0.0)), mlt + 16
+        (p.hd < HPK).select(ml[1].bitcast(fx.Float32), fx.Float32(0.0)), mlt + 16
     )
-    if const_expr(hook is not None):
-        hook(c, 2)
-    # ---- P of the two chunks (released by their (m, l) pairs): the lane's head row, 4 K steps of 32
-    # tokens, device-scope loads; rows 12..15 of the tile repeat row 11 (their outputs are unused)
-    pr = rsrc(part)
-    pl = prow + fx.min(m, HPK - 1) * P_HEAD + 4 * h
+
+
+def _load_p(c, pr, p):
+    """P of the wave's two chunks (released by their (m, l) pairs), issued: the lane's head row, 4 K
+    steps of 32 tokens, device scope; rows 12..15 of the tile repeat row 11 (their outputs are unused)"""
+    pl = p.prow + fx.min(c.m, HPK - 1) * P_HEAD + 4 * c.h
     pa = []
-    for kk in range_constexpr(4):
+    for kk in range(4):
         i = pl + (kk // 2) * (QH * P_HEAD) + (kk % 2) * 16
         lo4 = fx.Vector(
             bo.buffer_load(pr, i, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV)
@@ -883,10 +975,15 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
             bo.buffer_load(pr, i + 8, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV)
         )
         pa.append(_cat(lo4, hi4).bitcast(fx.BFloat16))
-    c.barrier()
-    # ---- wave 0, while P is in flight: the row's max over the chunks and the merged sum p, by head
-    # (lane = head; its half takes the even or the odd chunks, the halves meet by a lane swap)
-    if wave == 0:
+    return pa
+
+
+@flyc.jit
+def _row_max(c, lm):
+    """Wave 0, while P is in flight: the row's max over the chunks and the merged sum p, by head
+    (lane = head; its half takes the even or the odd chunks, the halves meet by a lane swap)."""
+    xs, W0, m, h = c.xs, c.M.W0, c.m, c.h
+    if c.wave == 0:
         cs_ = [2 * i + h for i in range(NCH // 2 + 1)]
         mt = xs + (W0 + lm.ML + m)
         ms = [
@@ -909,10 +1006,13 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
         if h == 0:
             fx.ptr_store(top, xs + (W0 + lm.TOP + m))
             fx.ptr_store(lsum, xs + (W0 + lm.TOP + 16 + m))
-    c.barrier()
-    if const_expr(hook is not None):
-        hook(c, 3)
-    # ---- O = P V of the two chunks, each scaled by 2^(m - top) of its heads (lane (n, h): heads 8 h + v)
+
+
+@flyc.jit
+def _pv(c, lm, pa, vt):
+    """O = P V of the wave's two chunks, each scaled by 2^(m - top) of its heads (lane (n, h): heads
+    8 h + v) -> the wave's partial."""
+    xs, W0, lane, wave, h = c.xs, c.M.W0, c.lane, c.wave, c.h
     tv = _ld8(xs + (W0 + lm.TOP + 8 * h))
     acc = [fx.Float32(0.0)] * 8
     for cc in range_constexpr(2):
@@ -930,14 +1030,15 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
         fx.Vector.from_elements(acc, fx.Float32),
         xs + (W0 + lm.PART + (wave * 32 + lane) * 8),
     )
-    if const_expr(hook is not None):
-        hook(c, 5)
-    c.barrier()
-    if const_expr(hook is not None):
-        hook(c, 6)
-    # ---- waves 0..7, wave v the outputs of heads v and 8 + v (lane (n, h): head 8 h + v, dim n): the
-    # sum of the 16 waves' partials and the local one, o = O / l, og = bf16(bf16(o) * sigmoid(gate)) ->
-    # og (bf16 pairs: the even lanes, one store instruction a wave); max |og| -> LDS
+
+
+@flyc.jit
+def _og(c, layer, t, kvh, dt, lm, hook):
+    """Waves 0..7, wave v the outputs of heads v and 8 + v (lane (n, h): head 8 h + v, dim n): the
+    sum of the 16 waves' partials and the local one, o = O / l, og = bf16(bf16(o) * sigmoid(gate)) ->
+    og (bf16 pairs: the even lanes, one store instruction a wave); max |og| -> LDS."""
+    xs, W0 = c.xs, c.M.W0
+    lane, wave, m, h = c.lane, c.wave, c.m, c.h
     if wave < 8:
         hq = 8 * h + wave
         ol = fx.ptr_load(xs + (W0 + lm.PART + (WAVES * 32 + lane) * 8 + wave))
@@ -972,10 +1073,14 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
             )
         if lane == 0:
             fx.ptr_store(amax, xs + (W0 + lm.AMX + wave))
-    c.barrier()
-    if wave == 0:
-        if lane == 0:
-            am = _ld8(xs + (W0 + lm.AMX))
+
+
+@flyc.jit
+def _og_amax(c, layer, t, pk, lm):
+    """Wave 0: the merge task's max |og|."""
+    if c.wave == 0:
+        if c.lane == 0:
+            am = _ld8(c.xs + (c.M.W0 + lm.AMX))
             a4 = [fx.max(am[2 * i], am[2 * i + 1]) for i in range(4)]
             c.put(
                 c.mb(layer, "og_amax"),
@@ -983,8 +1088,6 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
                 fx.max(fx.max(a4[0], a4[1]), fx.max(a4[2], a4[3])),
                 split=False,
             )
-    if const_expr(hook is not None):
-        hook(c, 4)
 
 
 def _sel_entries(c, layer, t, slots):
@@ -1056,13 +1159,160 @@ def _fused_task(c, layer, t, idx, hook, hook_m):
     _merge_close(c, layer, rw, idx, lm, vt, hook_m)
 
 
+# ---------------------------------------------------------------- S > 8: two rows a CTA, fused
+def _view(c, k):
+    """The CTA as the tasks of its ``k``-th row (0, 1) see it in a ``_pair_task``: the row's own LDS
+    areas, and the waves counted from 8 k (its score task and its last sums run on the CTA's waves
+    8 k .. 8 k + 7). ``k`` = c.wave // 8 (traced): the view of the wave's own row."""
+    v = copy.copy(c)
+    v.wave = (c.wave + 8 * k) % WAVES
+    v.tid = v.wave * LY.LANES + c.lane
+    v.M = copy.copy(c.M)
+    v.M.W0 = c.M.W0 + k * A_END
+    return v
+
+
+@flyc.jit
+def _poll_sel_pair(c, me, vs, sel, ts, tm, slots):
+    """``_poll_sel`` of a CTA with two rows: ``slots`` = the lane's (score slot of its own row ``tm``,
+    merge slot of row ts[0], merge slot of row ts[1]) -> [(count, block, KV slot)] of the three. The
+    first wave of each row's eight polls the row's count and hands it on through LDS."""
+    tag, r = c.tag, rsrc(sel)
+    at = [t * (LY.SEL_STRIDE * 2) + s * 4 for t, s in zip([tm, *ts], slots)]
+    cnt = [c.xi + (v.M.W0 + A_CNT) for v in vs]
+
+    def load_ents():
+        out = []
+        for a in at:
+            e = fx.Vector(bo.buffer_load(r, a, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV))  # fmt: skip
+            out += [e[i] for i in range(4)]
+        return fx.Vector.from_elements(out, fx.Int32)
+
+    ent0 = load_ents()
+    if me.wave == 0:
+
+        def load_count():
+            i = fx.Int32(tm * (LY.SEL_STRIDE * 2) + 2048)
+            return fx.Vector(bo.buffer_load(r, i, vec_width=2, dtype=T.i32, cache_modifier=CM_DEV))  # fmt: skip
+
+        got = _spin(load_count, lambda v: v[1] != tag)
+        if c.lane == 0:
+            fx.ptr_store(got[0], c.xi + (me.M.W0 + A_CNT))
+
+    def load_n():
+        return fx.Vector.from_elements([fx.ptr_load(p) for p in cnt], fx.Int32)
+
+    two = _spin(load_n, lambda v: (v[0] < 0) | (v[1] < 0))
+    n = [(c.wave < 8).select(two[0], two[1]), two[0], two[1]]
+
+    def stale(v):
+        p = None
+        for i in range_constexpr(3):
+            q = (slots[i] < n[i]) & ((v[4 * i + 1] != tag) | (v[4 * i + 3] != tag))
+            p = q if p is None else p | q
+        return p
+
+    v = _spin(load_ents, stale, first=ent0)
+    return [(n[i], v[4 * i], v[4 * i + 2]) for i in range(3)]
+
+
+@flyc.jit
+def _pair_task(c, layer, t0, idx, hook, hook_m):
+    """``_fused_task`` of the CTA's two rows ``t0`` and ``t0 + 8``, phase by phase: waves 0..7 take
+    the score task of the first, waves 8..15 (idle in a ``_fused_task`` until the merge) of the
+    second, and every wave its part of both merge tasks. Each row's tiles, their order in the sums
+    and so its bits are ``_fused_task``'s. The local tokens and the gate are staged in the wait for
+    q; the local chunk is computed behind the publish, by a wave that has no (m, l) pairs to store."""
+    assert not reuses_mtp_selection(c)
+    lm = _merge_lds(True)
+    kvh, dt = idx // DTILES, idx % DTILES
+    two = range(2)
+    ts = [t0, t0 + 8]
+    vs, me = [_view(c, k) for k in two], _view(c, c.wave // 8)
+    rws = [_row(vs[k], ts[k]) for k in two]
+    first = c.wave < 8
+    own = SimpleNamespace(
+        t=first.select(*ts),
+        **{
+            f: first.select(getattr(rws[0], f), getattr(rws[1], f))
+            for f in ("req", "pos0", "exbits", "albits")
+        },
+    )
+    # ---- q, the local tokens and the gate in one wait
+    qmb, kvnew, qp, part = (c.mb(layer, n) for n in ("q", "kvnew", "qp", "part"))
+    ks = [_local_k(vs[k], kvnew, rws[k], kvh) for k in two]
+    ls = [_local_v(vs[k], kvnew, rws[k], kvh, dt) for k in two]
+    for k in range_constexpr(2):
+        rtt = _rtt(c, rws[k].req)
+        _local_k_loc(rtt, rws[k], ks[k])
+        _local_v_loc(rtt, rws[k], ls[k])
+    cps = [[v.tid + i * THREADS for i in range(3)] for v in vs]
+    specs = _attn_q_specs(qmb, ts[0], cps[0]) + _attn_q_specs(qmb, ts[1], cps[1])
+    specs += [x.spec for x in ks + ls] + [_gate_spec(me, qp, own.t, kvh, dt, me.wave)]
+    got = c.poll(specs)
+    for k in range_constexpr(2):
+        _local_k_load(vs[k], layer, kvh, ks[k])
+        _local_v_load(vs[k], layer, ls[k])
+    fx.ptr_store(_gate(c, got[10]), c.xs + (me.M.W0 + lm.GT + c.lane * 8 + me.wave))
+    for k in range_constexpr(2):
+        _attn_q_store(vs[k], cps[k], got[3 * k : 3 * k + 3])
+        _local_k_store(vs[k], lm, ks[k], got[6 + k])
+        _local_v_store(vs[k], lm, ls[k], got[8 + k])
+    c.barrier()
+    if const_expr(hook is not None):
+        hook(c, 0)
+    if const_expr(hook_m is not None):
+        hook_m(c, 0)
+    slots = [_attn_slot(me, idx)] + [_merge_slot(v) for v in vs]
+    ea, *em = _poll_sel_pair(c, me, vs, c.mb(layer, "sel"), ts, own.t, slots)
+    acc, bits = _attn_scores(me, layer, own, idx, ea)
+    for k in range_constexpr(2):
+        _merge_tokens(vs[k], layer, rws[k], lm, em[k])
+    if const_expr(hook is not None):
+        hook(c, 2)
+    c.barrier()
+    if const_expr(hook is not None):
+        hook(c, 3)
+    vt = [_merge_v(vs[k], layer, idx, lm) for k in two]
+    if const_expr(hook_m is not None):
+        hook_m(c, 1)
+    _attn_publish(me, layer, own.t, idx, acc, bits, hook)
+    if me.wave == 1:
+        _merge_chunk(me, own, lm, A_Q + kvh * (HPK * QS))
+    # ---- both rows' merges
+    ps = [_part_at(vs[k], part, ts[k], kvh) for k in two]
+    ml = c.poll([p.ml for p in ps])
+    for k in range_constexpr(2):
+        _ml_store(vs[k], lm, ps[k], ml[k])
+    if const_expr(hook_m is not None):
+        hook_m(c, 2)
+    pa = [_load_p(vs[k], rsrc(part), ps[k]) for k in two]
+    c.barrier()
+    _row_max(me, lm)
+    c.barrier()
+    if const_expr(hook_m is not None):
+        hook_m(c, 3)
+    for k in range_constexpr(2):
+        _pv(vs[k], lm, pa[k], vt[k])
+    if const_expr(hook_m is not None):
+        hook_m(c, 5)
+    c.barrier()
+    if const_expr(hook_m is not None):
+        hook_m(c, 6)
+    _og(me, layer, own.t, kvh, dt, lm, hook_m)
+    c.barrier()
+    _og_amax(me, layer, own.t, idx, lm)
+    if const_expr(hook_m is not None):
+        hook_m(c, 4)
+
+
 def _is_fused(c, fused) -> bool:
     return c.S > 4 if fused is None else bool(fused)
 
 
 def _check(c):
     assert c.L <= LY.ATT_CHUNK // 16 and max(c.L, 3) <= NLOC
-    assert A_END <= c.M.PERS - c.M.W0, (A_END, c.M.PERS - c.M.W0)
+    assert 2 * A_END <= c.M.PERS - c.M.W0, (A_END, c.M.PERS - c.M.W0)
 
 
 @flyc.jit
@@ -1074,12 +1324,22 @@ def stage_qsa_attn(c, layer, hook=None, hook_merge=None, fused=None):
     (``og``, ``og_amax``; its inputs) and that stage does nothing.
     ``hook(c, k)`` / ``hook_merge(c, k)``: a test's callbacks at the points TL_ATT / TL_MRG."""
     _check(c)
-    for rho in range_constexpr(rounds(c.S)):
+    fuse = _is_fused(c, fused)
+    pairs = fuse and c.S > 8
+    for rho in range_constexpr(0, rounds(c.S), 2 if pairs else 1):
         live, t, idx = _attn_task_of(c, rho)
-        if live:
-            if const_expr(_is_fused(c, fused)):
+        if const_expr(pairs):
+            # rounds rho and rho + 1 at once: this CTA's rows t and t + 8
+            if t + 8 < c.S:
+                _pair_task(c, layer, t, idx, hook, hook_merge)
+            if const_expr(8 * (rho + 2) > c.S):  # CTAs with a row in round rho only
+                if live & (t + 8 >= c.S):
+                    _fused_task(c, layer, t, idx, hook, hook_merge)
+        elif const_expr(fuse):
+            if live:
                 _fused_task(c, layer, t, idx, hook, hook_merge)
-            else:
+        else:
+            if live:
                 _attn_task(c, layer, t, idx, hook)
 
 
