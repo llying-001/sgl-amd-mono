@@ -283,7 +283,7 @@ def build_qwen38_flash_next_kernel(
     row ``bid`` of the G_TIMELINE buffer. ``over`` (measurements): changes to the
     placement (``launch_place``)."""
     assert not key.block_fp8, "the gfx1250 launches read the Quark MXFP4 checkpoint"
-    keyed = (key_tuple(key, SOURCES), stamps, over)
+    keyed = (key_tuple(key, SOURCES), stamps, over) + LY.build_switches()
     LY.check_target()
     name = kernel_symbol(
         "qwen38_flash_next",

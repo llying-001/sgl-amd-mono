@@ -89,7 +89,14 @@ def build_stage_kernel(
     may add ``c.stamp(k)`` marks. (The 256 CTAs of a launch do not enter
     at the same moment; time a stage from its producers' stamp, not from TL_ENTER.)
     """
-    keyed = (key_tuple(key, SOURCES), _body_key(body), name, prologue, stop, stamps)
+    keyed = (
+        key_tuple(key, SOURCES),
+        _body_key(body),
+        name,
+        prologue,
+        stop,
+        stamps,
+    ) + LY.build_switches()
     LY.check_target()
     if (
         not isinstance(body, JitFunction)
