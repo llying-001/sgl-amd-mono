@@ -60,7 +60,11 @@ CASES = [
     ("S8-3001+pad", [3001], 1, False, 1.0),
     ("S8-7+pad", [7], 1, False, 1.0),
     ("S12-100k+8130+40", [100000, 8130, 40], 0, False, 1.0),
+    ("S12-1500+3001+pad", [1500, 3001], 1, False, 1.0),
+    # a CTA's two rows (t, t + 8): the short one first, tails only
+    ("S12-2+7+100k", [2, 7, 100000], 0, False, 1.0),
     ("S16-100k+8131+1500+pad", [100000, 8131, 1500], 1, True, 1.0),
+    ("S16-2+100k+7+8129", [2, 100000, 7, 8129], 0, False, 1.0),
 ]
 
 _launches = {}
@@ -303,7 +307,7 @@ def test_task_maps_cover_every_task_once_on_one_die_a_row():
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
 
-    for S in (1, 2, 3, 4, 5, 8, 16, 32):
+    for S in (1, 2, 3, 4, 5, 8, 12, 16, 32):
         rounds = QA.rounds(S)
         att = {
             (t, c): QA.attn_task_cta(S, t, c)
