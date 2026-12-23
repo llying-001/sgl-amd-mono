@@ -284,6 +284,36 @@ def test_mix_two_tiles(S, site, dies):
 
 
 @needs_gpu
+@pytest.mark.parametrize("R_", [1, 2, 3, 4])
+@pytest.mark.parametrize("kind", ["gdn", "qsa"])
+def test_moe_site_as_a_launch_places_it(R_, kind):
+    """The MoE site at the slots, tiles and dies ``launch_place`` gives a layer of ``kind``:
+    against the reference, and bit for bit the default placement."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
+
+    S = 4 * R_
+    place = launch_place(kind, S, R_).mix_m._asdict()
+    lines = _run_mix(S, "mb", "m", seeds=(16,), **place)
+    print("\n".join(lines))
+    host = H.MixHost(S, {"m": R.random_site(6, True)}, "mb")
+    h, _, tok = host.streams(17)
+    got = []
+    for kw in ({}, place):
+        host.publish_streams(h, tok, "m")
+        host.run(K.build_mix(S, "mb", "m", **kw))
+        assert host.error_words() == [0, 0, 0]
+        out = host.read_mix("m", kw.get("dies", 1))
+        got.append({k: v.clone() for k, v in out.items()})
+        host.next_step()
+    for name in ("x", "gate"):
+        assert torch.equal(got[0][name], got[1][name]), name
+
+
+@needs_gpu
 @pytest.mark.parametrize("S", [1, 2, 12, 16, 32])
 def test_mix_wide(S):
     """The other row counts the launch is parameterized for: a draft decode's R x 1

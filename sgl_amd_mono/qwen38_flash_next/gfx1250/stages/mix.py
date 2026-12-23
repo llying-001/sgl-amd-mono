@@ -26,15 +26,16 @@ Weights are read in place, row-major bf16 as SGLang keeps them: ``hc_norm.weight
 [10240], ``input_mix_weight_down`` [320, 10240], ``input_mix_weight_up`` [10240, 320],
 ``block_inject_weight`` [4, 10240].
 
-Task map (``mix_geom``: 124 CTAs, or 84 with two row tiles a down task; one cache die)
+Task map (``mix_geom``: 124 CTAs of a cache die, or 84 with two row tiles a down task)
 --------------------------------------------------------------------------------------
 A site is latency bound: streaming its 13 MB of weights is the small part, but a wave's
 instruction rate does not depend on what the CTA's other 15 waves do, a hand-off
 between CTAs takes a round trip (on one cache die about half of that across) and
-a poll notices it up to one poll period later. So: ONE hand-off inside the site
-(down -> up; past 8 rows a second one, below), every task on die-ordered slots of one die (``placed(base, "die")``),
-every task's weights requested before it polls, and the work of a task spread over all
-16 waves so that no wave's path is long.
+a poll notices it up to one poll period later. So: ONE hand-off inside the site up to 8
+rows (down -> up) and two past them (down -> down -> up, below), the tasks that work on a
+row on die-ordered slots of one die (``placed(base, "die")``), every task's weights
+requested before it polls, and the work of a task spread over all 16 waves so that no
+wave's path is long.
 
 A CTA's loads return in issue order and at a limited rate, so a task that starts with
 cold weights sees its inputs late. In a launch the kernel therefore places the down
@@ -59,12 +60,12 @@ site's row ``T0 + t``; the LDS and the loops are by the die's row t.)
   task polls the other three inject partials and publishes the combine gate.
 * **up**: 640 wave-level tasks of 4 output columns x the 4 branches (16 weight rows
   = one WMMA tile, K = 320 = 10 chained steps, 80 weight VGPRs in flight), 16 a CTA
-  (40 CTAs). The CTA sums the 4 branch partials of every low-rank value itself
-  (one poll round, a value a lane, two partials a load), SiLU, bf16 -> LDS: no
-  reducer and no second hand-off. That is 10 KB of tagged partials a row and CTA, and
-  past 8 rows (``mix_geom.SUMS``) reading them takes longer than a hand-off: there the
-  branch-3 down task of a row tile polls the other three partials, sums, and publishes
-  tt; an up CTA reads an eighth of the bytes. The 4
+  (40 CTAs). Up to 8 rows the CTA sums the 4 branch partials of every low-rank value
+  itself (one poll round, a value a lane, two partials a load), SiLU, bf16 -> LDS: no
+  reducer and no second hand-off. Past 8 rows (``mix_geom.SUMS``) reading them, 10 KB of
+  tagged partials a row and CTA, takes longer than a hand-off: there the branch-3 down
+  task of a row tile polls the other three partials, sums, and publishes tt; an up CTA
+  reads an eighth of the bytes. The 4
   branches of an output column sit in one lane pair (l, l ^ 16), so the gate, the
   product with hn and the branch mean need no LDS: the wave that ran the WMMAs
   publishes ``mixx`` (and the final mixer's global ``x_out``).
@@ -929,12 +930,12 @@ def _site(c, inject, tiles, dies):
     return g
 
 
-def _task(c, base, mode, dies):
-    """This CTA's task index in the part of a site placed at ``base`` (``dies=2``: at die
-    slot ``base`` of either die)."""
+def _task(c, base, n, mode, dies):
+    """This CTA's task index in the part of a site placed at ``base``, ``n`` tasks (``dies=2``:
+    at die slot ``base`` of either die, without wrapping)."""
     if dies == 1:
         return c.placed(base, mode)
-    assert mode == "die"
+    assert mode == "die" and 0 <= base <= LY.DIE_CTAS - n, (base, n, mode)
     return ((c.dslot & (LY.DIE_CTAS - 1)) + (LY.DIE_CTAS - base)) % LY.DIE_CTAS
 
 
@@ -976,8 +977,8 @@ def stage_mix(
     timeline point and the enabled points of the site's stamps (a stamping build)."""
     assert dies == 1 or src[0] != "embed"  # (its rstd table is by the launch's rows)
     g = _site(c, p_inj is not None, tiles, dies)
-    k = _task(c, base, mode, dies)
-    u = _task(c, base + g.D if base_up is None else base_up, mode, dies)
+    k = _task(c, base, g.D, mode, dies)
+    u = _task(c, base + g.D if base_up is None else base_up, g.U, mode, dies)
     if k < g.D:
         _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp)
     if u < g.U:
@@ -1047,13 +1048,13 @@ def mix_ahead(
     assert part in ("down", "up"), part
     g = _site(c, p_inj is not None, tiles, dies)
     if const_expr(part == "down"):
-        k = _task(c, base, mode, dies)
+        k = _task(c, base, g.D, mode, dies)
         down = c.ptr(layer, p_down)
         inj = c.ptr(layer, p_inj) if g.inject else None
         if k < g.D:
             _ask_down(c, g, down, inj, k)
     else:
-        u = _task(c, base + g.D if base_up is None else base_up, mode, dies)
+        u = _task(c, base + g.D if base_up is None else base_up, g.U, mode, dies)
         up = c.ptr(layer, p_up)
         if u < g.U:
             _ask_up(c, up, u)
