@@ -104,6 +104,12 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # arguments (h_in, launch_id), not from the pointer table: they may be new tensors in
     # every step, and a graph capture cannot upload a table
     mtp_args: bool = False
+    # The attention block's output ``og`` goes to out_proj as FP8 codes of its producers, not
+    # as bf16 (launches of 5 .. 16 rows; ``layout.og_codes``)
+    og_codes: bool = False
+    # The same for the attention mixer's output ``a.mixx``, the input of in_proj / qsa_proj
+    # (``layout.mixx_codes``)
+    mixx_codes: bool = False
 
     def __post_init__(self) -> None:
         kinds = self.layers
