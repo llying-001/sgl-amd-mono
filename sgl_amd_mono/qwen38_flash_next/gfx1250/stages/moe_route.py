@@ -11,7 +11,7 @@
                  of the rows' experts as a bitmap in LDS. The waves that rank no row stage x as MXFP8 rows
                  (the experts' B operand: E4M3 codes, one E8M0 scale a 32-value block, aiter's ``RoundUp``
                  rule and its native ``v_cvt_scalef32_pk8_fp8_bf16``: bit-identical to the codes SGLang's
-                 stock path feeds the expert GEMM).
+                 stock path feeds the expert GEMM); under ``shares_x8`` every wave reads the published rows.
 ``union`` / ``slot_expert``  a wave's own task needs one lookup in the bitmap, no table.
 ``tables`` / ``ranks`` / ``rank_weights``  the LDS route tables (``RouteLayout``), off the path to the expert
                  stream: the slots, the rows' ranks, the softmax weights renormalized over the top-10 and the
@@ -84,7 +84,7 @@ MID_DW = 192
 # ---------------------------------------------------------------- the router's lists (router CTAs -> every CTA)
 # In the tail of the ``mid`` region: [S][LIST_Q][32 tiles][2] key pairs, ranks 2 q and 2 q + 1 of a tile side by
 # side (lane l of a load takes tile l: a load of a wave is 512 consecutive bytes), then the S shared-gate logits
-# (f32) and, on a line of its own, the go pair.
+# (f32) and, on a line of its own, the go pair. Under ``shares_x8`` x's MXFP8 rows follow (``x8_index``).
 LIST_Q = TOPK // 2
 LIST_ROW = LIST_Q * 2 * WAVE
 
@@ -421,7 +421,8 @@ X8_ROW = HIDDEN // 4
 def shares_x8(S):
     """Whether the router's CTAs publish x as MXFP8 rows and every CTA reads those: half the bytes of the bf16
     rows. With many rows a CTA's loads return in order behind x, the lists it polls among them, so x's size
-    decides when the experts are known. (Up to 4 rows the other waves rank meanwhile: ``rank_waves``.)"""
+    decides when the experts are known. (Up to 4 rows the other waves rank meanwhile: ``rank_waves``. More
+    than 16 rows would fit the region too, but no launch has them.)"""
     return WAVES // 4 < S <= WAVES
 
 
@@ -547,7 +548,8 @@ def _router_b(c):
 def router_tile(c, layer, loads):
     """A router CTA: x in (the bf16 rows first: the GEMM waits for nothing else), the tile's GEMM (16 waves
     split K, the accumulators summed through LDS in wave order), its lists, the f32 logits (pairs ``row * 528 +
-    expert``, the shared gate's at expert 512), and last the MXFP8 rows that the CTA's experts need."""
+    expert``, the shared gate's at expert 512), and last the MXFP8 rows that the CTA's experts need. Under
+    ``shares_x8`` it publishes its part of those rows once it has x, and stages none itself."""
     ws_, tile, _ = loads
     S, NCT, tid, lane, wave, xs_ = c.S, c.NCT, c.tid, c.lane, c.wave, c.xs
     L = moe_lds(c)
@@ -713,8 +715,9 @@ def _x_mx8(c, layer, w0):
 
 @flyc.jit
 def route_ids(c, layer, x=True):
-    """x as MXFP8 rows in LDS (``x`` False, a test: not staged; a router CTA has them), every row's top-10
-    (TOPI) and the bitmap of their union; ends with the LDS barrier. Returns the ranking wave's ``rank_row``
+    """x as MXFP8 rows in LDS (``x`` False, a test without the router stage: not staged), every row's top-10
+    (TOPI) and the bitmap of their union; ends with the LDS barrier. A router CTA has the rows already, but
+    under ``shares_x8`` it reads the published ones like every other. Returns the ranking wave's ``rank_row``
     keys (row = wave, + 16 a round)."""
     S, wave = c.S, c.wave
     router = moe_state(c).get(("router", layer))
