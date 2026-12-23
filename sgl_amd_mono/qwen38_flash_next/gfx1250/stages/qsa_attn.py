@@ -988,7 +988,12 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
         y = fx.Float32(o.to(fx.BFloat16)) * fx.ptr_load(
             xs + (W0 + lm.GT + lane * 8 + wave)
         )
-        yb = fx.Float32(y.to(fx.BFloat16))
+        if const_expr(codes):
+            # the instruction itself: LLVM fuses a cast that is the only use of ``y`` with the
+            # multiply (``v_fma_mixlo_bf16``: rounded once, where SGLang rounds twice)
+            yb = bf2_f32(fx.Int32(rocdl.cvt_pk_bf16_f32(y, y)))[0]
+        else:
+            yb = fx.Float32(y.to(fx.BFloat16))
         amax = wave_max((hq < HPK).select(fx.max(yb, -yb), fx.Float32(0.0)))
         # the pair (dim n, n + 1) of an even lane: its neighbour's value, read while every lane is
         # active (a cross-lane read under a lane mask sees only the masked lanes)
