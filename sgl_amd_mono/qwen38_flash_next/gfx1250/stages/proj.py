@@ -741,7 +741,9 @@ class _Lazy:
 
 NB_STAGE = 3  # LDS barriers of ``_stage_cols``
 STAGE_BATCH = 24  # poll specs a batch of a staging wave (it holds no weights)
-STAGE_HOLD = 40  # specs whose words (2 VGPRs each) may wait in registers for the scales
+STAGE_HOLD = 64  # specs whose words (2 VGPRs each) may wait in registers for the scales
+# out_proj's: with more it takes the scales from the producers' partials, in one pass
+OUT_HOLD = 40
 
 
 @flyc.jit
@@ -1287,7 +1289,7 @@ def _out_proj(c, layer, src, parts, base, mode, hc, ks, sk, npiece, relay, combi
         nj = K // 4 // (nsw * WAVE)  # column rounds of the staging waves
         # the scale from the activation itself while its words fit the registers;
         # wider launches take it from the producers' partials and quantize in one pass
-        amx = None if c.S * nj <= STAGE_HOLD else c.mb(layer, "og_amax")
+        amx = None if c.S * nj <= OUT_HOLD else c.mb(layer, "og_amax")
         if c.wave < ks:
             part = c.wave  # the tile's K pieces, in K order
             units = _issue(
