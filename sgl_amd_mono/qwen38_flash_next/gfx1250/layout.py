@@ -478,7 +478,7 @@ def launch_tag(step: int, launch_id: int) -> int:
 
 # ---------------------------------------------------------------- scratch (mailboxes)
 # what a region's value words hold: "bf16" two bf16 a pair (element 2 i in the low
-# half), "f32" one f32, "i32" one int32
+# half), "f32" one f32, "i32" one int32 ("mixd": but bf16 in its slot 4, stages/mix.py)
 REGION_KINDS = {
     "qp": "bf16", "q": "bf16", "kvnew": "bf16", "qi": "bf16", "cnew": "bf16",
     "ilog": "f32", "sel": "i32", "cand_k": "i32", "cand_bl": "i32", "part": "f32",
@@ -517,7 +517,8 @@ def region_pairs(T: int, R: int = 1) -> list:
     ]
     for hc in ("a", "m"):
         out += [
-            (hc + ".mixd", MIX_KSPLIT * T * HC_LOWRANK),  # f32 [KSPLIT][T][320]
+            # f32 [KSPLIT][T][320]; slot 4 holds bf16 past 8 rows (stages/mix.py)
+            (hc + ".mixd", MIX_KSPLIT * T * HC_LOWRANK),
             (hc + ".mixx", T * HIDDEN // 2),  # bf16 [T][2560]
             (hc + ".injp", MIX_KSPLIT * T * 4),  # f32 [KSPLIT][T][4]
         ]
