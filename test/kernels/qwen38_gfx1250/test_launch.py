@@ -43,6 +43,7 @@ from qwen38_gfx1250.conftest import load_fixture, needs_gpu
 from qwen38_gfx1250.mailbox_host import RESERVED_ROWS, StageBench
 
 from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+from sgl_amd_mono.qwen38_flash_next.gfx1250.runner import code_options
 
 # ROW_TOL: a region inside the layer; OUT_TOL: the streams after the experts and the final
 # mixer's output, where an expert near the router's cutoff can change. OUT_TOL is SGLang's own
@@ -74,8 +75,8 @@ KV_CASES = [(*c, False) for c in CASES] + [(*c, True) for c in CASES[3:]]
 KV_IDS = IDS + [i + "_kv8" for i in IDS[3:]]
 
 
-# the build options the runner turns on (``runner.code_options``)
-SERVED = {"og_codes": True, "mixx_codes": True}
+# the build options of the launches that serving runs: on, unless the environment turns one off
+SERVED = code_options()
 
 
 def _build(bench):
