@@ -70,25 +70,27 @@ def _key(S, kind="gdn", L=4):
 
 
 # ---------------------------------------------------------------- kernels under test
-GATE, LOOK = P.GATE_LANES, P.LOOK  # the stages' defaults
+GATE, LOOK, HOLD = P.GATE_LANES, P.LOOK, P.STAGE_HOLD  # the stages' defaults
 
 
-def _traced(body, detail=False, landed=False, gate=None, look=None):
+def _traced(body, detail=False, landed=False, gate=None, look=None, hold=None):
     """``body(c)`` traced with the stages' timeline marks (``P.TL_DETAIL``), the
-    weights-landed probe, the poll gate (``P.GATE_LANES``) and the activation operands in
-    flight (``P.LOOK``) switched as asked (None: the stages' defaults)."""
+    weights-landed probe, the poll gate (``P.GATE_LANES``), the activation operands in
+    flight (``P.LOOK``) and the activation words kept for the scales (``P.STAGE_HOLD``)
+    switched as asked (None: the stages' defaults)."""
 
     lanes = GATE if gate is None else gate
     ahead = LOOK if look is None else look
+    held = HOLD if hold is None else hold
 
     def run(c):
         P.TL_DETAIL, P.PROBE_LANDED = detail, landed
-        P.GATE_LANES, P.LOOK = lanes, ahead
+        P.GATE_LANES, P.LOOK, P.STAGE_HOLD = lanes, ahead, held
         try:
             body(c)
         finally:
             P.TL_DETAIL, P.PROBE_LANDED = False, False
-            P.GATE_LANES, P.LOOK = GATE, LOOK
+            P.GATE_LANES, P.LOOK, P.STAGE_HOLD = GATE, LOOK, HOLD
 
     return flyc.jit(run)
 
@@ -348,7 +350,14 @@ def build_late(stage, S, delay_ticks, **kw):
     tag = "".join(ch if ch.isalnum() else "_" for ch in str(sorted(kw.items())))
     return build_stage_kernel(
         _key(S, kind),
-        _traced(body, kw.get("detail", False), False, kw.get("gate"), kw.get("look")),
+        _traced(
+            body,
+            kw.get("detail", False),
+            False,
+            kw.get("gate"),
+            kw.get("look"),
+            kw.get("hold"),
+        ),
         name=f"late_{stage}_{delay_ticks}_{tag}",
         stamps=True,
     )
@@ -1245,8 +1254,10 @@ LATE_TICKS = (
 )
 
 
-# (stage, its arguments; "gate" / "look": the stages' switches (what the poll gate
-# and the operands loaded ahead buy); "detail": a build with the stages' marks;
+# (stage, its arguments; "gate" / "look" / "hold": the stages' switches (what the poll
+# gate, the operands loaded ahead and the words kept in registers for the scales buy; at
+# "hold" 40 a launch of 12 or 16 rows polls the activation a second time); "detail": a
+# build with the stages' marks;
 # "s1": out_proj with package S1's ``combine_rows`` after the GEMM)
 LATE_CASES = [
     ("in_proj", {}),
@@ -1255,10 +1266,12 @@ LATE_CASES = [
     ("in_proj", {"late": IP_SITE, "site": True}),
     ("in_proj", {"gate": 0}),
     ("in_proj", {"look": 1}),
+    ("in_proj", {"hold": 40}),
     ("in_proj", {"detail": True}),
     ("qsa_proj", {}),
     ("qsa_proj", {"site": True}),
     ("qsa_proj", {"look": 1}),
+    ("qsa_proj", {"hold": 40}),
     ("qsa_proj", {"detail": True}),
     ("out_proj", {}),
     ("out_proj", {"gate": 0}),
