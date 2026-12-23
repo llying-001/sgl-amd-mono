@@ -50,6 +50,7 @@ LEAF_OPS = (
     "sglang.srt.layers.attention.qsa.kernel:qsa_decode_topk",
     "sglang.srt.layers.attention.qsa.kernel:expand_qsa_block_indices",
     "sglang.kernels.ops.kvcache.kvcache:store_cache",
+    "sglang.srt.mem_cache.memory_pool:_fp8_store_kv",
     "sglang.srt.layers.attention.qsa.sparse_attn:sparse_gqa_decode_splitk_triton",
     "sglang.kernels.ops.elementwise.elementwise:fused_sigmoid_mul",
     "sglang.kernels.ops.embeddings.qwen4_ngram:fused_qwen4_ngram_hash",

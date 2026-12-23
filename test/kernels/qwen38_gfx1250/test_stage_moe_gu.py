@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
     ),
     reason="needs a gfx1250 GPU",
 )
-ROWS = (4, 8, 16)  # 16: more than 8 block tasks a CTA (two task rounds)
+ROWS = (4, 8, 12, 16)  # 16: more than 8 block tasks a CTA (two task rounds)
 
 
 @pytest.mark.parametrize("S", ROWS)

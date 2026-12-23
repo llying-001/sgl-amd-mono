@@ -9,8 +9,8 @@ build), then the stage's TL0 + 1 first task's weights issued (accepted by the me
 published, + 4 combine inputs polled, + 5 combine published (CTAs with a combine tile)."""
 
 import torch
-
 from s5 import shim
+
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import moe_down as md
 
 TICK_US = 1e6 / 99.85e6

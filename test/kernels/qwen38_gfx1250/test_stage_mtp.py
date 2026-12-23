@@ -145,7 +145,7 @@ class Rig:
         return stats
 
 
-@pytest.mark.parametrize("S", [1, 4, 8])
+@pytest.mark.parametrize("S", [1, 4, 8, 12, 16])
 def test_mtp_model_is_sglangs(S):
     """The model against SGLang's ops on the same inputs (the proof of the reference):
     the normalized rows up to the order of the fp32 row sum, H inside the band."""
@@ -176,7 +176,9 @@ def test_mtp_model_is_sglangs(S):
     assert miss <= h_s.numel() // 1000
 
 
-CASES = [(1, 4), (2, 4), (1, 1), (2, 1)]  # draft extend R x 4, draft decode R x 1
+# draft extend R x 4, draft decode R x 1; the spin build takes all rows at once
+CASES = [(1, 4), (2, 4), (3, 4), (4, 4), (1, 1), (2, 1), (3, 1), (4, 1)]
+SPIN_CASES = [(R, L) for R, L in CASES if R * L <= 8]
 
 
 @pytest.mark.parametrize("R,L", CASES)
@@ -184,7 +186,7 @@ def test_mtp_fusion_matches_sglang(R, L):
     _fusion_case(R, L)
 
 
-@pytest.mark.parametrize("R,L", CASES)
+@pytest.mark.parametrize("R,L", SPIN_CASES)
 def test_mtp_fusion_spin_matches_sglang(R, L):
     """``MtpTune(sync="spin")``: the staging meets on LDS words instead of barriers
     (written while the GPUs were paused: first run after the repair)."""
@@ -253,7 +255,7 @@ def _fusion_case(R, L, tune=None):
 H_ABS, H_SAME = 2.0**-7, 0.99
 
 
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["R1", "R2"])
+@pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"], ids=["R1", "R2", "R3", "R4"])
 @pytest.mark.parametrize("kind", ["draft_extend", "draft_decode"])
 def test_mtp_fusion_against_sglangs_forward(kind, name, fixture_of):
     """B2's fixtures: draft forwards SGLang itself ran on the tiny model (draft
@@ -288,10 +290,13 @@ def test_mtp_fusion_against_sglangs_forward(kind, name, fixture_of):
 
 
 def test_mtp_rows_ok():
-    """The widths the stage takes: the launches' rows up to R = 2 (S = 8 rows)."""
-    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mtp import mtp_rows_ok
+    """The rows staged at once: a launch of more takes them in chunks."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mtp import (
+        CHUNK_ROWS,
+        mtp_rows_ok,
+    )
 
-    assert all(mtp_rows_ok(S) for S in (1, 2, 4, 8))
+    assert all(mtp_rows_ok(S) for S in (1, 2, 4, CHUNK_ROWS))
     assert not mtp_rows_ok(12)
 
 
@@ -338,7 +343,7 @@ def test_mtp_latency(R, L, packed):
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["inplace", "packed"])
-@pytest.mark.parametrize("R,L", CASES)
+@pytest.mark.parametrize("R,L", SPIN_CASES)
 def test_mtp_latency_spin(R, L, packed):
     """``test_mtp_latency`` of the ``sync="spin"`` build (first run after the repair)."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mtp as MT

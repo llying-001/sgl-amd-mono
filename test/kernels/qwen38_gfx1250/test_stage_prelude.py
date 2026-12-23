@@ -179,6 +179,8 @@ CASES = [
     (2, 3001, (), (5,)),
     (2, 50021, (1,), ()),  # a CUDA graph's pad request
     (2, 3001, (0, 1), ()),  # every request padded
+    (3, 3001, (), (6,)),
+    (4, 50021, (3,), (9,)),
 ]
 
 
@@ -231,7 +233,9 @@ def test_prelude_emb_as_mailbox_pairs(R, pad):
     assert int(host.written(0, "ple_h").sum()) == n
 
 
-@pytest.mark.parametrize("name", ["r1", "r2"], ids=["S4", "S8"])
+@pytest.mark.parametrize(
+    "name", ["r1", "r2", "r3", "r4"], ids=["S4", "S8", "S12", "S16"]
+)
 def test_prelude_against_sglangs_forward(name, fixture_of):
     """B2's fixtures: verify steps SGLang itself ran on the tiny model (its pools, its
     batch, its n-gram table). The ids and the embedding rows are SGLang's bit for bit,

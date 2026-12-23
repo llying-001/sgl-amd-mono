@@ -59,6 +59,11 @@ compressed slot 0 (its dump); the kernel leaves slot 0 alone. A pad request (poo
 0, ``seq_lens`` 1, loc 0) is computed like any other: its rows land in the dump slots
 (ring rows [0, ring), compressed slot 0); its K / V are not stored (SGLang's
 ``store_cache`` skips the reserved KV slot 0, and so does the kernel).
+
+An FP8 KV cache (``key.kv_fp8``) gets the bytes of SGLang's ``_fp8_store_kv``: the bf16 K / V
+cast to E4M3 (nearest even, no scale; past the FP8 range a NaN of the value's sign, as torch's
+cast). SGLang's attention reads this step's tokens back from the cache, so ``kvnew`` carries
+the values of the stored codes. The index keys stay bf16.
 """
 
 from typing import NamedTuple
@@ -77,6 +82,7 @@ from flydsl.expr.typing import T
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf2_f32,
+    fp8_pack4,
     hw_rsq,
     rsrc,
     sload64,
@@ -87,6 +93,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import kernel_sources
 
 from .. import layout as LY
+from ..base import fp8_bf16x8
 from ..config import EPS
 
 SOURCES = kernel_sources(__name__)
@@ -329,17 +336,38 @@ def _loc(c, t):
     return sload64(c.gptr(LY.G_LOC) + fx.Int64(t) * 8)
 
 
+def _fp8_like_torch(w0, w1):
+    """Four bf16 (two pair words) -> their E4M3 codes (a word) as torch and SGLang's store cast
+    them: nearest even, a NaN of the value's sign past the FP8 range (|x| > 464), for inf and
+    for NaN. The convert codes a NaN of either sign 0xFF, so the signs are the values' own."""
+    code = fp8_pack4(*_floats([w0, w1]))
+    sign = ((w0 >> 8) & 0x80) | ((w0 >> 16) & 0x8000)
+    sign = sign | ((w1 << 8) & 0x800000) | (w1 & fx.Int32(-0x80000000))
+    return (code & 0x7F7F7F7F) | sign
+
+
+def _kv_cast(c, words):
+    """This lane's 8 elements of a K / V row (bf16 pair words) -> (the words the KV cache
+    stores, the cached values as bf16 pair words): an FP8 cache holds SGLang's cast of them."""
+    if not c.key.kv_fp8:
+        return words, words
+    codes = [_fp8_like_torch(*words[i : i + 2]) for i in range(0, len(words), 2)]
+    kept = fp8_bf16x8(*codes).bitcast(fx.Int32)
+    return codes, [kept[i] for i in range(len(words))]
+
+
 def _kv_store(c, layer, slot, t, kvh, words):
-    """This lane's 16 B of the KV row (pool ``slot``) of row t, head kvh: a 64-bit base
+    """This lane's words of the KV row (pool ``slot``) of row t, head kvh: a 64-bit base
     (the pool may be past 4 GiB). As SGLang's ``store_cache``, a row whose
     ``out_cache_loc`` is 0 (the reserved padding slot: a graph's pad rows) is not
     stored."""
     loc = _loc(c, t)
-    base = c.ptr(layer, slot) + loc * (KVH * HD * 2) + fx.Int64(kvh * (HD * 2))
+    nb = LY.kv_bytes(c.key)
+    base = c.ptr(layer, slot) + loc * (KVH * HD * nb) + fx.Int64(kvh * (HD * nb))
     bo.buffer_store(
         fx.Vector.from_elements(list(words), fx.Int32),
-        c.rsrc_if(base, loc != fx.Int64(0), HD * 2),
-        c.lane * 4,
+        c.rsrc_if(base, loc != fx.Int64(0), HD * nb),
+        c.lane * len(words),
     )
 
 
@@ -372,24 +400,25 @@ def _k_task(c, layer, t, kvh):
         LY.QP_K_OFF // 2 + kvh * (HD // 2),
         c.ptr(layer, LY.P_KNORM),
     )
+    stored, words = _kv_cast(c, words)
     _put_words(
         c, c.mb(layer, "kvnew"), t * (KVH * HD) + kvh * (HD // 2) + c.lane * 4, words
     )
-    _kv_store(c, layer, LY.P_KBUF, t, kvh, words)
+    _kv_store(c, layer, LY.P_KBUF, t, kvh, stored)
 
 
 def _v_task(c, layer, t, kvh):
     qp = c.mb(layer, "qp")
     at = t * QP_PAIRS + LY.QP_V_OFF // 2 + kvh * (HD // 2) + c.lane * 4
     got = c.poll([(qp, at, 2), (qp, at + 2, 2)])
-    words = got[0] + got[1]
+    stored, words = _kv_cast(c, got[0] + got[1])
     _put_words(
         c,
         c.mb(layer, "kvnew"),
         t * (KVH * HD) + (KVH + kvh) * (HD // 2) + c.lane * 4,
         words,
     )
-    _kv_store(c, layer, LY.P_VBUF, t, kvh, words)
+    _kv_store(c, layer, LY.P_VBUF, t, kvh, stored)
 
 
 # ---------------------------------------------------------------- indexer

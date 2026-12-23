@@ -349,6 +349,7 @@ class StageBench:
             ring=p[self.P + "ring"].shape[0] // p["req_to_token"].shape[0]
             if self.kind == "qsa"
             else 8,  # fmt: skip
+            kv_fp8=self.kind == "qsa" and p[self.P + "k"].dtype == REF.FP8,
         )
         if self.draft:
             f.update(first_src="mtp", final_mix=True)

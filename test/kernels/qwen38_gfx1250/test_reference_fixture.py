@@ -247,7 +247,8 @@ def test_bench_of_every_layer_kind(name, monkeypatch):
             bench.publish(rname)
             rep = bench.compare(rname)
             assert rep.ok and (rep.exact or e.reduce == "sum0"), str(rep)
-        assert torch.equal(bench.host.h_in, bench.t["h_in"])
+        # the PLE layer's launch gets the streams before the PLE
+        assert torch.equal(bench.host.h_in, bench._h_in())
         # publishing is not a state write
         assert not bench.untouched(list(bench.pools))
         del bench

@@ -28,7 +28,9 @@ of a batch size): an 8-slot QSA index-key ring (SGLang sizes it
 ``next_pow2(compress_ratio + verify rows - 1)``), BF16 GDN SSM states
 (``--mamba-ssm-dtype bfloat16``), and the per-draft-token verify scratch
 (``intermediate_ssm`` and the conv windows), which SGLang allocates under
-``--enable-amd-monokernel`` in place of its lossless (u, k, g) tuple ring.
+``--enable-amd-monokernel`` in place of its lossless (u, k, g) tuple ring. The K / V
+caches are bf16 or FP8 E4M3 (``--kv-cache-dtype``), the target's and the draft's each on
+its own: a launch is built for the dtype of the pool it is bound to.
 """
 
 from __future__ import annotations
@@ -104,6 +106,8 @@ EAGER_TABLES = 64
 # the index-key ring slots a request this kernel is built for (SGLang's size for a
 # 4-row verify), and the epoch buffer's int32 words (the guard block and spare)
 RING = 8
+# the K / V caches the kernels are built for (--kv-cache-dtype); the index keys stay bf16
+KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 EPOCH_WORDS = 64
 
 
@@ -190,9 +194,20 @@ class _Base:
     def _hold(self, t: torch.Tensor) -> None:
         self._held[t.data_ptr()] = t
 
-    def _scratch(self, nbytes: int) -> torch.Tensor:
-        """The hand-off mailboxes: zeroed once (every tag stale), never cleared."""
-        return torch.zeros(nbytes // 4, dtype=torch.int32, device=self.device)
+    def _scratch(self, n_layers: int, widths) -> dict:
+        """The hand-off mailboxes of the launches of up to ``n_layers`` layers, (rows,
+        requests) -> buffer: zeroed once (every tag stale), never cleared. A width has a
+        buffer of its own: the attention's P words carry no tag (``stages/qsa_attn.py``),
+        and where they lie another row count's layout has the tags of a region it polls.
+        A word left there would pass for the tag of the step whose tag has its value."""
+        return {
+            (T, R): torch.zeros(
+                LY.scratch_layout(n_layers, T, R)[1] // 4,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            for T, R in widths
+        }
 
     def _launch(self, key: MonoBuild, *args) -> None:
         """Launch ``key`` on the current stream through its compiled function
@@ -275,18 +290,30 @@ def qsa_cache_reasons(kvp, layer_id: int) -> list[str]:
             f"is built for {RING} (--speculative-num-draft-tokens 4)"
         )
     for name, b in (("K", k_buf), ("V", v_buf)):  # 64-bit addressed (any pool size)
-        if b.dtype != torch.bfloat16 or not b.is_contiguous() or b.shape[-2:] != (2, 256):  # fmt: skip
+        if b.dtype not in KV_DTYPES or not b.is_contiguous() or b.shape[-2:] != (2, 256):  # fmt: skip
             reasons.append(
                 f"layer {layer_id}: the {name} cache is {b.dtype} "
-                f"{tuple(b.shape)}, the kernel writes contiguous bf16 [slots, 2, 256]"
+                f"{tuple(b.shape)}, the kernel writes contiguous bf16 or FP8 E4M3 "
+                "[slots, 2, 256]"
             )
+    if k_buf.dtype != v_buf.dtype:
+        reasons.append(f"layer {layer_id}: K is {k_buf.dtype}, V {v_buf.dtype}")
     for name, b in (("index-key ring", ring), ("compressed index keys", comp)):
-        if not b.is_contiguous() or b.numel() * b.element_size() >= 2**32:
+        if (
+            b.dtype != torch.bfloat16
+            or not b.is_contiguous()
+            or b.numel() * b.element_size() >= 2**32
+        ):
             reasons.append(
-                f"layer {layer_id}: the {name} must be contiguous and under 4 GiB "
+                f"layer {layer_id}: the {name} must be contiguous bf16 and under 4 GiB "
                 "(32-bit buffer offsets)"
             )
     return reasons
+
+
+def kv_is_fp8(kvp, layer_id: int) -> bool:
+    """Whether SGLang's K / V cache holds FP8 E4M3 (``MonoBuild.kv_fp8``)."""
+    return kvp.get_key_buffer(layer_id).dtype == torch.float8_e4m3fn
 
 
 class VerifyRunner(_Base):
@@ -317,13 +344,10 @@ class VerifyRunner(_Base):
         self.L, self.max_reqs = int(ntok), int(max_reqs)
         self.plans = launch_plans(kinds)
         S = self.max_reqs * self.L
-        # one scratch for every R: a launch only accepts pairs tagged with its own
-        # (step, launch) epoch
-        nbytes = max(
-            LY.scratch_layout(4 + 2, r * self.L, r)[1]
-            for r in range(1, self.max_reqs + 1)
+        # a launch only accepts pairs tagged with its own (step, launch) epoch
+        self.scratch = self._scratch(
+            4 + 2, [(r * self.L, r) for r in range(1, self.max_reqs + 1)]
         )
-        self.scratch = self._scratch(nbytes)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.h_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
         self.ssq_bufs = [
@@ -407,10 +431,11 @@ class VerifyRunner(_Base):
                 f"the n-gram intermediate context must be int64 [>= {R}, >= {L}, 2] "
                 "(the verify scratch of speculative decoding)"
             )
-        ssm_dtypes = set()
+        ssm_dtypes, kv_dtypes = set(), set()
         for layer_id, kind in enumerate(self.kinds):
             if kind == "qsa":
                 reasons += qsa_cache_reasons(kvp, layer_id)
+                kv_dtypes.add(kvp.get_key_buffer(layer_id).dtype)
                 continue
             cache = gdn_cache(kvp, layer_id)
             conv, ssm = cache.conv[0], cache.temporal
@@ -483,6 +508,8 @@ class VerifyRunner(_Base):
                     )
         if len(ssm_dtypes) > 1:
             reasons.append(f"the GDN layers' SSM states differ in dtype: {ssm_dtypes}")
+        if len(kv_dtypes) > 1:
+            reasons.append(f"the QSA layers' K / V caches differ in dtype: {kv_dtypes}")
         return reasons
 
     def _tables_for(self, fb, pos, rtp, kvp, cos, R: int):
@@ -572,6 +599,7 @@ class VerifyRunner(_Base):
             ictx_row=ngram_ictx.stride(0),
             ssm_bf16=bool(ssm_bf16),
             ring=ring_width(kvp),
+            kv_fp8=kv_is_fp8(kvp, rp_layer),
         )
         return tables, meta
 
@@ -583,6 +611,7 @@ class VerifyRunner(_Base):
         if S > MAX_T:
             raise ValueError(f"Qwen3.8-Flash-Next monokernel: {S} rows past {MAX_T}")
         tables, keys = self.prepare_step(fb, pos)
+        scratch = self.scratch[S, int(fb.batch_size)]
         h = self.h_bufs[1]  # unused by the prelude launch, which embeds the tokens
         for i, key in enumerate(keys):
             out = self.h_bufs[i % 2]
@@ -591,7 +620,7 @@ class VerifyRunner(_Base):
                 h.data_ptr(),
                 out.data_ptr(),
                 tables[i].data_ptr(),
-                self.scratch.data_ptr(),
+                scratch.data_ptr(),
                 self.epoch.data_ptr(),
                 i,
             )
@@ -624,12 +653,10 @@ class DraftRunner(_Base):
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
         S = self.max_reqs * self.L_ext
-        nbytes = max(
-            LY.scratch_layout(1 + 2, r * t, r)[1]
-            for r in range(1, self.max_reqs + 1)
-            for t in (1, self.L_ext)
+        self.scratch = self._scratch(
+            1 + 2,
+            [(r * t, r) for r in range(1, self.max_reqs + 1) for t in (1, self.L_ext)],
         )
-        self.scratch = self._scratch(nbytes)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.x_buf = torch.empty(S, HIDDEN, **bf16)
         # draft step i + 1 reads step i's output: a step writes the buffer its
@@ -737,6 +764,7 @@ class DraftRunner(_Base):
             first_src="mtp",
             ring=ring_width(kvp),
             mtp_index_stride=mtp_index_stride,
+            kv_fp8=kv_is_fp8(kvp, self.layer_id),
         )
         return self._keep(key, (self._upload(rows), build))
 
@@ -755,7 +783,7 @@ class DraftRunner(_Base):
             0,
             hc.data_ptr(),
             table.data_ptr(),
-            self.scratch.data_ptr(),
+            self.scratch[build.rows, build.nreq].data_ptr(),
             self.epoch.data_ptr(),
             0,
         )

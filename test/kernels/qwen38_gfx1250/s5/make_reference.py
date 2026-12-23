@@ -10,7 +10,6 @@ import os
 import sys
 
 import torch
-
 from s5 import fixture, reference
 
 OUT = os.path.join(os.environ.get("S5_SCRATCH", "/scratch"), "ref")

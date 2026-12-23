@@ -94,13 +94,11 @@ def test_the_plugin_registers_the_target_and_the_draft_for_gfx1250():
     assert found is None and "gfx950" in why
 
 
-def test_the_widths_are_one_and_two_requests_and_a_constant_away_from_eight():
-    assert q38.GFX1250_MAX_R == q38.MAX_R == 2
-    assert q38.SPEC.devices["gfx1250"].widths == (4, 8)
+def test_the_widths_are_one_to_four_requests():
+    assert q38.GFX1250_MAX_R == q38.MAX_R == 4
+    assert q38.SPEC.devices["gfx1250"].widths == (4, 8, 12, 16)
     # the draft: a draft extend of R x 4 rows or a draft decode of R x 1
-    assert mtp.SPEC.devices["gfx1250"].widths == tuple(range(1, 9))
-    # everything below the spec is written for S = 4 R up to 32 rows: the widths
-    # are the spec's constant alone
+    assert mtp.SPEC.devices["gfx1250"].widths == tuple(range(1, 17))
     assert q38.WIDTHS == tuple(
         range(q38.TOKENS, q38.MAX_R * q38.TOKENS + 1, q38.TOKENS)
     )
@@ -130,6 +128,53 @@ def test_an_f32_ssm_state_is_refused():
     reasons = _config_reasons(_replace(VL, text_config=_replace(TEXT, mamba_ssm_dtype="float32")))  # fmt: skip
     assert len(reasons) == 1 and "--mamba-ssm-dtype bfloat16" in reasons[0]
     assert q38.SSM_DTYPES == (torch.bfloat16,)
+
+
+def test_the_kv_cache_is_bf16_or_fp8_e4m3_for_the_target_and_the_draft():
+    args = q38.SPEC.requires.server_args
+    # what --kv-cache-dtype / --speculative-draft-kv-cache-dtype may name; None: the
+    # draft's cache follows the target's
+    assert args["kv_cache_dtype"] == {"auto", "bfloat16", "fp8_e4m3"}
+    assert args["speculative_draft_kv_cache_dtype"] == {
+        None,
+        "auto",
+        "bf16",
+        "bfloat16",
+        "fp8_e4m3",
+    }
+    for name in ("fp8_e5m2", "mxfp8", "int8", "fp4_e4m3_block16"):
+        assert name not in args["kv_cache_dtype"]
+        assert name not in args["speculative_draft_kv_cache_dtype"]
+
+
+# (--kv-cache-dtype, --speculative-draft-kv-cache-dtype) -> (target, draft) in FP8
+KV_MIXES = [
+    ("auto", None, (False, False)),
+    ("fp8_e4m3", "bf16", (True, False)),
+    ("bfloat16", "fp8_e4m3", (False, True)),
+    ("fp8_e4m3", "fp8_e4m3", (True, True)),
+]
+
+
+@pytest.mark.parametrize("kv,draft_kv,fp8", KV_MIXES)
+def test_the_targets_and_the_drafts_kv_dtype_are_chosen_apart(kv, draft_kv, fp8):
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+    args = q38.SPEC.requires.server_args
+    assert kv in args["kv_cache_dtype"]
+    assert draft_kv in args["speculative_draft_kv_cache_dtype"]
+    # the dtypes SGLang gives the two pools, then the build each pool gets
+    for is_draft, want in enumerate(fp8):
+        _, dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=kv, quant_config=None, model_dtype=torch.bfloat16,
+            is_draft_worker=bool(is_draft), is_dflash=False,
+            speculative_draft_attention_backend="aiter",
+            speculative_draft_kv_cache_dtype=draft_kv,
+        )  # fmt: skip
+        assert dtype in runner.KV_DTYPES
+        kvp = _qsa_pool(kv_dtype=dtype)
+        assert runner.qsa_cache_reasons(kvp, 3) == []
+        assert runner.kv_is_fp8(kvp, 3) is want
 
 
 def test_native_fp8_is_refused():
@@ -505,15 +550,18 @@ def test_the_expert_views_invert_sglangs_gfx1250_load():
 
 
 # ---------------------------------------------------------------- pools
-def _qsa_pool(ring=8, reqs=4, kv_dtype=torch.bfloat16):
+FP8_KV = torch.float8_e4m3fn
+
+
+def _qsa_pool(ring=8, reqs=4, kv_dtype=torch.bfloat16, v_dtype=None, comp=torch.bfloat16):  # fmt: skip
     bf = dict(dtype=torch.bfloat16)
     return SimpleNamespace(
         qsa_rope_position_buffer=torch.zeros(reqs * ring, 3, dtype=torch.int64),
         qsa_num_request_slots=reqs,
         get_key_buffer=lambda i: torch.zeros(64, 2, 256, dtype=kv_dtype),
-        get_value_buffer=lambda i: torch.zeros(64, 2, 256, dtype=kv_dtype),
+        get_value_buffer=lambda i: torch.zeros(64, 2, 256, dtype=v_dtype or kv_dtype),
         get_qsa_key_state_buffer=lambda i: torch.zeros(reqs * ring, 1, 128, **bf),
-        get_qsa_compressed_k_buffer=lambda i: torch.zeros(16, 1, 128, **bf),
+        get_qsa_compressed_k_buffer=lambda i: torch.zeros(16, 1, 128, dtype=comp),
     )
 
 
@@ -523,6 +571,30 @@ def test_the_index_key_ring_must_hold_eight_slots():
     reasons = runner.qsa_cache_reasons(_qsa_pool(ring=4), 3)
     assert len(reasons) == 1 and "ring of 4 slots" in reasons[0]
     assert len(runner.qsa_cache_reasons(_qsa_pool(kv_dtype=torch.float32), 3)) == 2
+
+
+def test_the_live_pool_chooses_the_kv_dtype():
+    assert not MonoBuild(plan="qsa", nreq=1, ntok=4).kv_fp8
+    for dtype, fp8 in ((torch.bfloat16, False), (FP8_KV, True)):
+        kvp = _qsa_pool(kv_dtype=dtype)
+        assert runner.qsa_cache_reasons(kvp, 3) == []
+        assert runner.kv_is_fp8(kvp, 3) is fp8
+        key = MonoBuild(plan="qsa", nreq=1, ntok=4, kv_fp8=fp8)
+        assert LY.kv_bytes(key) == dtype.itemsize
+        # its own launcher: the dtype is a field of the kernel cache key
+        assert dict(key_tuple(key, "digest"))["kv_fp8"] is fp8
+
+
+def test_other_kv_caches_are_refused():
+    # MI300's E4M3 (another bias), another FP8, K and V that differ
+    for dtype in (torch.float8_e4m3fnuz, torch.float8_e5m2):
+        assert len(runner.qsa_cache_reasons(_qsa_pool(kv_dtype=dtype), 3)) == 2
+    mixed = _qsa_pool(kv_dtype=FP8_KV, v_dtype=torch.bfloat16)
+    reasons = runner.qsa_cache_reasons(mixed, 3)
+    assert len(reasons) == 1 and "K is" in reasons[0]
+    # the index keys stay bf16 (--qsa-indexer-dtype)
+    reasons = runner.qsa_cache_reasons(_qsa_pool(kv_dtype=FP8_KV, comp=FP8_KV), 3)
+    assert len(reasons) == 1 and "compressed index keys" in reasons[0]
 
 
 def _gdn_cache(ssm_dtype=torch.bfloat16, snapshots=True, rows=2):
@@ -574,6 +646,16 @@ def test_the_pools_of_the_monokernel_flag_are_taken():
     r = _verify_runner(["gdn", "gdn", "gdn", "qsa"])
     rtp, kvp = _pools(_gdn_cache())
     assert r.cache_reasons(rtp, kvp, 2) == []
+
+
+def test_every_qsa_layer_has_one_kv_dtype():
+    r = _verify_runner(["gdn", "qsa", "qsa"])
+    rtp, kvp = _pools(_gdn_cache())
+    kvp.get_key_buffer = kvp.get_value_buffer = lambda i: torch.zeros(
+        64, 2, 256, dtype=FP8_KV if i == 1 else torch.bfloat16
+    )
+    reasons = r.cache_reasons(rtp, kvp, 2)
+    assert len(reasons) == 1 and "differ in dtype" in reasons[0]
 
 
 def test_an_f32_ssm_pool_is_refused():
@@ -697,6 +779,28 @@ def test_the_draft_keeps_sglangs_index_sharing(monkeypatch, shared):
     assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8_KV], ids=["bf16", "fp8"])
+def test_a_draft_step_is_built_for_the_drafts_own_kv_cache(monkeypatch, dtype):
+    from sglang.srt.model_executor import forward_context
+
+    rtp = SimpleNamespace(req_to_token=torch.zeros(4, 64, dtype=torch.int32))
+    kvp = _qsa_pool(kv_dtype=dtype)
+    monkeypatch.setattr(forward_context, "get_req_to_token_pool", lambda: rtp)
+    monkeypatch.setattr(forward_context, "get_token_to_kv_pool", lambda: kvp)
+    monkeypatch.setattr(packing, "mtp_rows", lambda views, *a: [a[-1]] * 3)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    dr = runner.DraftRunner(
+        views={}, embed_w=torch.zeros(4, 4), cos_sin=lambda: torch.zeros(8, 64),
+        layer_id=0, ntok_extend=4, max_reqs=1, eos_token_id=0, device="cpu",
+    )  # fmt: skip
+    fb = _step("DRAFT_EXTEND_V2", 1, 4)
+    i64 = dict(dtype=torch.int64)
+    fb.positions, fb.out_cache_loc = torch.arange(4), torch.arange(4)
+    fb.req_pool_indices, fb.seq_lens = torch.ones(1, **i64), torch.ones(1, **i64)
+    _, key = dr.prepare_step(fb, fb.spec_info.hidden_states)
+    assert key.first_src == "mtp" and key.kv_fp8 is (dtype == FP8_KV)
+
+
 def test_building_the_draft_leaves_the_sharing_flag_alone():
     import inspect
 
@@ -705,3 +809,95 @@ def test_building_the_draft_leaves_the_sharing_flag_alone():
         "if not block_fp8 and not GFX1250:" in src
         and "_turn_off_mtp_index_share" in src
     )
+
+
+# ---------------------------------------------------------------- the scratch
+def _issued(max_reqs):
+    """(runner, build key, scratch address) of every launch that steps of 1 .. ``max_reqs``
+    requests issue: a verify, a draft extend and a draft decode each."""
+    got = []
+    kw = dict(
+        embed_w=None, cos_sin=None, eos_token_id=0, device="cpu", max_reqs=max_reqs
+    )
+    kinds = ["gdn", "gdn", "gdn", "qsa"] * 12
+    verify = runner.VerifyRunner(
+        kinds=kinds, layers={}, final={}, ngram={}, ntok=q38.TOKENS, **kw
+    )
+    draft = runner.DraftRunner(views={}, layer_id=0, ntok_extend=q38.TOKENS, **kw)
+    table = SimpleNamespace(data_ptr=lambda: 0)
+
+    def draft_key(fb, *_):
+        R = fb.batch_size
+        return table, draft._build_key(
+            plan="qsa", nreq=R, ntok=fb.input_ids.numel() // R, final_mix=True,
+            first_src="mtp", mtp_index_stride=1,
+        )  # fmt: skip
+
+    n = len(verify.plans)
+    verify.prepare_step = lambda fb, pos: ([table] * n, verify.keys(fb.batch_size, {}))
+    draft.prepare_step = draft_key
+    for who, r in (("verify", verify), ("draft", draft)):
+        r._launch = lambda key, h, out, tab, scratch, *_, who=who: got.append(
+            (who, key, scratch)
+        )
+    for R in range(1, max_reqs + 1):
+        rows = R * q38.TOKENS
+        verify.launch(SimpleNamespace(batch_size=R, input_ids=torch.zeros(rows)), None)
+        for S in (rows, R):
+            ids = torch.zeros(S, dtype=torch.int64)
+            hidden = torch.zeros(S, HC_DIM, dtype=torch.bfloat16)
+            draft.launch(SimpleNamespace(batch_size=R, input_ids=ids), hidden)
+    return got, (verify, draft)  # (the runners own the buffers)
+
+
+def _regions(key, scratch):
+    """Name -> (first, end) byte address of the launch's mailbox regions."""
+    at = LY.scratch_layout(len(key.layers) + 2, key.rows, key.nreq)[0]
+    size = {n: 8 * p for n, p in LY.region_pairs(key.rows, key.nreq)}
+    return {k: (scratch + o, scratch + o + size[k.split(".", 1)[1]]) for k, o in at.items()}  # fmt: skip
+
+
+def _polled(key):
+    """The regions whose tags a launch waits for."""
+    names = []
+    for i, kind in enumerate(key.layers):
+        own = "a.mixd a.injp a.mixx m.mixd m.injp m.mixx og og_amax h1 h1ssq mid dpart h2 h2ssq"  # fmt: skip
+        own += " qp q kvnew" if kind == "qsa" else " ip"
+        if kind == "qsa" and not (key.mtp_index_stride and key.ntok == 1):
+            own += " qi cnew ilog sel cand_bl"  # (a draft decode takes the extend's selection)
+        names += [f"L{i}.{n}" for n in own.split()]
+    names += ["L0.ple_kv", "L0.ple_h", "L0.ple_ssq"] if key.ple_first else []
+    names += ["L0.mtp_h", "L0.mtp_ssq"] if key.first_src == "mtp" else []
+    return names + ([f"L{len(key.layers) + 1}.a.mixd"] if key.final_mix else [])
+
+
+@pytest.mark.parametrize("max_reqs", [2, 4])
+def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
+    # the attention hands P over as plain words (stages/qsa_attn.py): on the tags of a launch
+    # of another width, whose regions lie elsewhere, one of them passes for a tag at the step
+    # that has its value
+    pytest.importorskip("flydsl")
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.qsa_attn import P_WORDS, PART_ROW
+
+    issued, _keep = _issued(max_reqs)
+    assert len(issued) == max_reqs * (13 + 2)
+    words, tags = {}, {}
+    for who, key, scratch in issued:
+        width = (who, key.nreq, key.ntok)
+        at = _regions(key, scratch)
+        for i in (i for i, kind in enumerate(key.layers) if kind == "qsa"):
+            p0 = at[f"L{i}.part"][0]
+            words.setdefault(width, set()).update(
+                (p0 + 4 * t * PART_ROW, p0 + 4 * (t * PART_ROW + P_WORDS))
+                for t in range(key.rows)
+            )
+        tags.setdefault(width, set()).update((n, *at[n]) for n in _polled(key))
+    bad = [
+        (a, "on", name, "of", b)
+        for a in words
+        for b in tags
+        if a != b
+        for name, lo, hi in tags[b]
+        if any(p < hi and lo < q for p, q in words[a])
+    ]
+    assert not bad, bad

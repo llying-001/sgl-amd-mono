@@ -50,10 +50,12 @@ G_MTP_FCH fc_embedding.weight / fc_hidden.weight bf16 [2560, 2560] row-major (or
 their ``ple.pack_bf16_tiles`` copies). Needs the launch prologue (LDS ``EMB_TOK``:
 the rows' token ids).
 
-The LDS holds the 5 S rows at once for S <= 8 (R <= 2 in a draft extend); wider
-launches need the K phases of gfx950's stage (not implemented: the stage raises).
+The LDS holds the activation rows of ``CHUNK_ROWS`` = 8 launch rows. A wider launch takes
+its rows in chunks of 8, one after another on the weights that stay in registers: the
+next chunk's rows are loaded while a chunk is multiplied and published.
 """
 
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -116,6 +118,7 @@ MTP_ENTER, MTP_STAGED_POINT, MTP_POINT, MTP_ISSUED_POINT, MTP_MMA_POINT = 3, 4, 
 # a profiling build (``MtpTune.marks == 2``): thread 0's pass 1 done, the rstd
 # published, its pass 2 done
 MTP_P1_POINT, MTP_RSTD_POINT, MTP_P2_POINT = 8, 9, 10
+CHUNK_ROWS = 8  # rows staged and multiplied at once: 5 x 8 activation rows in the LDS
 SPIN_LIMIT = 1 << 20  # polls of an LDS wait before the launch is failed (tens of ms)
 assert HIDDEN % (32 * KS) == 0 and ROW_ITEMS % WAVE == 0 and STEPS * 2 <= 48
 
@@ -127,7 +130,7 @@ def _rows_alloc(S: int) -> int:
 
 
 def mtp_rows_ok(S: int) -> bool:
-    """Whether the stage takes a launch of S rows: the staged rows and the norm
+    """Whether S rows can be staged at once: the staged rows and the norm
     weights fit the LDS work area, the rows' sums the small-outputs area, the 2 S
     rstd one wave."""
     M = LY.lds_map(S)
@@ -169,12 +172,12 @@ def stage_mtp_fusion(c, base=MTP_BASE, mode=MTP_MODE, rstd_out=None, tune=None):
     mailboxes ``mtp_h`` / ``mtp_ssq`` of layer 0 (module docstring). ``rstd_out``
     (tests): address of an f32 [256][2 S] buffer that receives every task CTA's row
     rstd (S embedding rows, then S hidden rows). ``tune``: ``MtpTune``."""
-    if not mtp_rows_ok(c.S):
-        raise NotImplementedError(
-            f"stage_mtp_fusion: {c.S} rows need K phases (the LDS holds the 5 S rows for S <= 8)"
-        )
     tune = MtpTune() if tune is None else tune
     if tune.sync == "spin":
+        if not mtp_rows_ok(c.S):
+            raise NotImplementedError(
+                f"stage_mtp_fusion: {c.S} rows at once do not fit the LDS (sync='barrier' takes chunks)"
+            )
         _mtp_fusion_spin(c, base, mode, rstd_out, tune)
     else:
         _mtp_fusion(c, base, mode, rstd_out, tune)
@@ -271,28 +274,200 @@ def _wbase(c, rg, k0, packed):
     return fresh(w) & 0x1FFFFFFF
 
 
+def _chunk_geom(c, t0, n):
+    """The LDS map and the wave-rounds of the rows [t0, t0 + n) of the launch (free of
+    traced values but the LDS map's)."""
+    g = SimpleNamespace(t0=t0, n=n)
+    M = c.M
+    g.stride = LY.act_stride(HIDDEN)
+    g.nct = LY.nct(4 * n)  # column tiles of the hidden rows (>= the embedding rows')
+    g.ACT = M.ACT  # the 5 n staged rows: n embedding rows, then the 4 n (t, b) rows
+    # pre_fc_norm_embedding | pre_fc_norm_hidden, raw: behind the widest chunk's rows
+    g.NW = g.ACT + _rows_alloc(min(c.S, CHUNK_ROWS)) * g.stride
+    g.n_ewr, g.n_hwr = ROW_WR * n, TOK_WR * n  # wave-rounds of the two kinds of rows
+    g.PART, g.RSTD = (
+        M.OUTS,
+        M.OUTS + g.n_ewr + g.n_hwr,
+    )  # the wave-rounds' sums; [2 n] rstd
+    g.DUMP = g.RSTD + 4 * -(-2 * n // 4)  # [32] words for the lanes that store nothing
+    g.NRE, g.NRH = -(-g.n_ewr // WAVES), -(-g.n_hwr // WAVES)  # rounds a wave
+    return g
+
+
+@flyc.jit
+def _issue_rows(c, g, emb_addr, hin_addr, tb):
+    """The loads of a chunk's rows, in flight -> (embedding items, hidden items): wave w
+    takes the wave-rounds w + 16 j of either kind (``tb``: the thread's first dword)."""
+    n = g.n
+    ews = []
+    r_emb = rsrc(emb_addr)
+    for j in range_constexpr(g.NRE):
+        ge = c.wave + j * WAVES
+        t = fx.min(ge // ROW_WR, n - 1)
+        k = ge - (ge // ROW_WR) * ROW_WR
+        tok = uniform(fx.ptr_load(c.xi + (c.M.EMB_TOK + g.t0 + t)))
+        # a wave-round past the rows reads the table's first bytes
+        at = (ge < g.n_ewr).select(tok * (HIDDEN // 2) + k * (WAVE * 4), fx.Int32(0))
+        ews.append(
+            fx.Vector(bo.buffer_load(r_emb, at + c.lane * 4, vec_width=4, dtype=T.i32))
+        )
+    hws = []
+    r_hin = rsrc(hin_addr)
+    for j in range_constexpr(g.NRH):
+        # one descriptor for the rounds every wave has
+        r_h = (
+            r_hin
+            if (j + 1) * WAVES <= g.n_hwr
+            else c.rsrc_if(
+                hin_addr, c.wave + j * WAVES < g.n_hwr, (g.t0 + n) * HC_DIM * 2
+            )
+        )
+        at = tb + (j * (THREADS * 4) + g.t0 * (HC_DIM // 2))
+        hws.append(fx.Vector(bo.buffer_load(r_h, at, vec_width=4, dtype=T.i32)))
+    return ews, hws
+
+
+@flyc.jit
+def _stage_rows(c, g, ews, hws, nws, rstd_out):
+    """A chunk's rows normalized into the LDS rows (ends with the barrier). ``nws``: the
+    norm weights' words, stored to LDS on the way ([]: they are there)."""
+    S, n = c.S, g.n
+    # the norm weights -> LDS (raw); pass 1: the wave-rounds' sums of squares
+    ps = fresh(c.tid0)
+    for i in range_constexpr(len(nws)):
+        if c.wave + i * WAVES < NW_ITEMS // WAVE:
+            fx.ptr_store(nws[i], c.xi + (g.NW + (ps + i * THREADS) * 4))
+    for j in range_constexpr(g.NRE):
+        ge = c.wave + j * WAVES
+        if ge < g.n_ewr:
+            _pass1(c, ews[j], g.PART + ge, g.DUMP)
+    for j in range_constexpr(g.NRH):
+        gh = c.wave + j * WAVES
+        if gh < g.n_hwr:
+            _pass1(c, hws[j], g.PART + g.n_ewr + gh, g.DUMP)
+    c.barrier()
+    # ---- the 2 n rstd (lanes of wave 0): an embedding row's over its 2560, a
+    # token's over the 10240 of its 4 hidden rows (one RMS over the 4 streams)
+    if c.wave == 0:
+        e = c.lane
+        hid = e >= n
+        p0 = hid.select(
+            g.n_ewr + fx.min(e - n, n - 1) * TOK_WR, fx.min(e, n - 1) * ROW_WR
+        )
+        pw = []
+        for i in range_constexpr(TOK_WR // 4):
+            v = fx.Vector(fx.ptr_load(c.xs + (g.PART + p0 + 4 * i), result_type=c.v4f))
+            pw += [v[x] for x in range(4)]
+        s_row = pw[0]
+        for i in range_constexpr(1, ROW_WR):
+            s_row = s_row + pw[i]
+        s_more = pw[ROW_WR]
+        for i in range_constexpr(ROW_WR + 1, TOK_WR):
+            s_more = s_more + pw[i]
+        mean = hid.select((s_row + s_more) / float(HC_DIM), s_row / float(HIDDEN))
+        rs = fx.Float32(1.0) / fmath.sqrt(mean + EPS)
+        fx.ptr_store(rs, c.xs + (e < 2 * n).select(g.RSTD + e, g.DUMP + e))
+        if const_expr(rstd_out is not None):
+            if e < 2 * n:  # a debug build: this lane condition waits
+                row = hid.select(S - n + g.t0 + e, g.t0 + e)
+                bo.buffer_store(rs, rsrc(rstd_out), c.bid * (2 * S) + row)
+    c.barrier()
+    # ---- pass 2 (while the weights fly): the items normalized -> the LDS rows
+    rsv = []
+    for i in range_constexpr(-(-2 * n // 4)):
+        v = fx.Vector(fx.ptr_load(c.xs + (g.RSTD + 4 * i), result_type=c.v4f))
+        rsv += [v[x] for x in range(4)]
+    for j in range_constexpr(g.NRE):
+        ge = c.wave + j * WAVES
+        if ge < g.n_ewr:
+            t = ge // ROW_WR
+            at = (ge - t * ROW_WR) * (WAVE * 4) + c.lane * 4
+            _pass2(
+                c, ews[j], _pick_u(t, rsv[0:n]), g.NW + at, g.ACT + t * g.stride + at
+            )
+    for j in range_constexpr(g.NRH):
+        gh = c.wave + j * WAVES
+        if gh < g.n_hwr:
+            rho = gh // ROW_WR  # the hidden row 4 t + b of the wave-round
+            t = gh // TOK_WR
+            q4 = (c.tid + j * THREADS) * 4  # its items, as dwords of the 4 n rows
+            _pass2(
+                c,
+                hws[j],
+                _pick_u(t, rsv[n : 2 * n]),
+                g.NW + ROW_ITEMS * 4 + q4 - t * (HC * ROW_ITEMS * 4),
+                g.ACT + n * g.stride + q4 + rho * (g.stride - ROW_ITEMS * 4),
+            )
+    c.barrier()
+
+
+@flyc.jit
+def _fuse_rows(c, g, ws, rg, part, rows, clamp, marks):
+    """The WMMAs of a chunk's rows (K part ``part`` of this wave's GEMM, whose staged rows
+    are ``rows``: the first and how many), the cross-wave sums and the rows' outputs of
+    row tile ``rg``."""
+    n, nct = g.n, g.nct
+    row0, nrow = rows
+    acc = c.zero_acc(nct)
+    for s in range_constexpr(STEPS):
+        for ct in range_constexpr(nct):
+            # a column past the GEMM's rows reads the next LDS row (its result is
+            # never read): no two lanes of a half on one LDS bank
+            col = fx.min(c.m + 16 * ct, nrow - 1) if clamp else c.m + 16 * ct
+            w0 = g.ACT + (row0 + col) * g.stride + (part * STEPS + s) * 16 + c.h * 8
+            bv = _bf16x16(
+                fx.Vector(fx.ptr_load(c.xi + w0, result_type=c.v4i)),
+                fx.Vector(fx.ptr_load(c.xi + (w0 + 4), result_type=c.v4i)),
+            )
+            acc[ct] = _wmma(_bf16x16(ws[s][0], ws[s][1]), bv, acc[ct])
+    c.store_acc(acc, 0, nct)
+    c.barrier()
+    if const_expr(marks):
+        c.stamp(MTP_MMA_POINT)
+    # ---- a thread an output element (column 4 t + b, weight row): half the path
+    # of a thread a pair. The odd row of a pair comes from the neighbour lane
+    nel = 16 * HC * n
+    for q0 in range_constexpr(0, nel, THREADS):
+        if c.wave * WAVE + q0 < nel:
+            col = (c.tid + q0) // 16  # = 4 t + b
+            t = col // HC
+            br = col % HC
+            r = c.m
+            ye = bf16_round(c.red_rows(0, KS, r, t, 0, nct))
+            yh = bf16_round(c.red_rows(KS, KS, r, col, 0, nct))
+            o = bf16_round(ye + yh)
+            o_odd = xshfl(o, 1)
+            if (c.lane & 1) == 0:
+                c.put_bf(
+                    c.mb(0, "mtp_h"),
+                    (g.t0 + t) * (HC_DIM // 2) + br * (HIDDEN // 2) + rg * 8 + (r >> 1),
+                    o,
+                    o_odd,
+                    split=False,  # 16 lanes x 8 B
+                )
+            # the tile's 16 rows of a column are the 16 lanes of a wave half
+            ss = butterfly(o * o, (8, 4, 2, 1))
+            if r == 0:
+                at = (g.t0 * HC + col) * LY.NPART + rg
+                c.put(c.mb(0, "mtp_ssq"), at, ss, split=False)
+
+
 @flyc.jit
 def _mtp_fusion(c, base, mode, rstd_out, tune):
     S = c.S
     c.stamp(MTP_ENTER)
     rg = c.placed(base, mode)
     if rg < LY.OUT_RG:
-        M = c.M
-        stride = LY.act_stride(HIDDEN)
-        nct = LY.nct(4 * S)  # column tiles of the hidden rows (>= the embedding rows')
-        ACT = M.ACT  # the 5 S staged rows: S embedding rows, then the 4 S (t, b) rows
-        NW = (
-            ACT + _rows_alloc(S) * stride
-        )  # pre_fc_norm_embedding | pre_fc_norm_hidden, raw
-        n_ewr, n_hwr = ROW_WR * S, TOK_WR * S  # wave-rounds of the two kinds of rows
-        PART, RSTD = M.OUTS, M.OUTS + n_ewr + n_hwr  # the wave-rounds' sums; [2 S] rstd
-        DUMP = RSTD + 4 * -(-2 * S // 4)  # [32] words for the lanes that store nothing
-        NRE, NRH = -(-n_ewr // WAVES), -(-n_hwr // WAVES)  # rounds a wave
+        chunks = [
+            _chunk_geom(c, t0, min(CHUNK_ROWS, S - t0))
+            for t0 in range(0, S, CHUNK_ROWS)
+        ]
         emb_addr, hin_addr = c.gptr(LY.G_EMBED_W), c.gptr(LY.G_MTP_HIN)
         pe_addr, ph_addr = c.gptr(LY.G_MTP_PE), c.gptr(LY.G_MTP_PH)
         fce_addr, fch_addr = c.gptr(LY.G_MTP_FCE), c.gptr(LY.G_MTP_FCH)
 
-        # ---- every load of the stage is issued here, the weights last: loads return
+        # ---- the loads of the stage (of its first chunk of rows) are issued here, the
+        # weights last: loads return
         # in issue order, so nothing the staging reads waits behind the weights, and
         # the staging runs while they fly. The work is spread evenly: a wave-round
         # (32 items of 8 elements) lies inside one row; wave w takes wave-rounds
@@ -317,36 +492,7 @@ def _mtp_fusion(c, base, mode, rstd_out, tune):
             else:
                 w = bo.buffer_load(r_ph, (q - ROW_ITEMS) * 4, vec_width=4, dtype=T.i32)
             nws.append(fx.Vector(w))
-        ews = []
-        r_emb = rsrc(emb_addr)
-        for j in range_constexpr(NRE):
-            ge = c.wave + j * WAVES
-            t = fx.min(ge // ROW_WR, S - 1)
-            k = ge - (ge // ROW_WR) * ROW_WR
-            tok = uniform(fx.ptr_load(c.xi + (M.EMB_TOK + t)))
-            # a wave-round past the rows reads the table's first bytes
-            at = (ge < n_ewr).select(tok * (HIDDEN // 2) + k * (WAVE * 4), fx.Int32(0))
-            ews.append(
-                fx.Vector(
-                    bo.buffer_load(r_emb, at + c.lane * 4, vec_width=4, dtype=T.i32)
-                )
-            )
-        hws = []
-        r_hin = rsrc(hin_addr)
-        for j in range_constexpr(NRH):
-            # one descriptor for the rounds every wave has
-            r_h = (
-                r_hin
-                if (j + 1) * WAVES <= n_hwr
-                else c.rsrc_if(hin_addr, c.wave + j * WAVES < n_hwr, S * HC_DIM * 2)
-            )
-            hws.append(
-                fx.Vector(
-                    bo.buffer_load(
-                        r_h, tb + j * (THREADS * 4), vec_width=4, dtype=T.i32
-                    )
-                )
-            )
+        ews, hws = _issue_rows(c, chunks[0], emb_addr, hin_addr, tb)
         membar()
         # the two weight tiles: waves 0..7 hold tile rg of fc_embedding, waves 8..15
         # of fc_hidden, 10 K steps each
@@ -354,10 +500,14 @@ def _mtp_fusion(c, base, mode, rstd_out, tune):
         part = c.wave % KS
         wbytes = fx.Int32(0 if tune.dry else HIDDEN * HIDDEN * 2)
         r_w = rsrc(is_h.select(fch_addr, fce_addr), fx.Int64(wbytes))
-        row0 = is_h.select(
-            fx.Int32(S), fx.Int32(0)
-        )  # first staged row of this wave's GEMM
-        nrow = is_h.select(fx.Int32(4 * S), fx.Int32(S))
+        # the staged rows of this wave's GEMM, a chunk: (first, how many)
+        rows = [
+            (
+                is_h.select(fx.Int32(g.n), fx.Int32(0)),
+                is_h.select(fx.Int32(4 * g.n), fx.Int32(g.n)),
+            )
+            for g in chunks
+        ]
         wbase = _wbase(c, rg, part * STEPS, tune.packed)
         wstep, woff = (256, 128) if tune.packed else (16, 4)
         cm = tune.cm if tune.cm >= 0 else (CM_NT if tune.packed else 0)
@@ -389,76 +539,11 @@ def _mtp_fusion(c, base, mode, rstd_out, tune):
         if const_expr(tune.marks):
             c.stamp(MTP_ISSUED_POINT)
 
-        # ---- from here to the WMMAs nothing may wait for the weights: no lane
+        # ---- from here to the first WMMAs nothing may wait for the weights: no lane
         # condition (a change of the EXEC mask waits, with ``s_wait_xcnt``, until
         # the loads in flight are accepted: under the stream most of their flight),
         # only wave-uniform branches and selects.
-        # the norm weights -> LDS (raw); pass 1: the wave-rounds' sums of squares
-        ps = fresh(c.tid0)
-        for i in range_constexpr(NW_ROUNDS):
-            if c.wave + i * WAVES < NW_ITEMS // WAVE:
-                fx.ptr_store(nws[i], c.xi + (NW + (ps + i * THREADS) * 4))
-        for j in range_constexpr(NRE):
-            ge = c.wave + j * WAVES
-            if ge < n_ewr:
-                _pass1(c, ews[j], PART + ge, DUMP)
-        for j in range_constexpr(NRH):
-            g = c.wave + j * WAVES
-            if g < n_hwr:
-                _pass1(c, hws[j], PART + n_ewr + g, DUMP)
-        c.barrier()
-        # ---- the 2 S rstd (lanes of wave 0): an embedding row's over its 2560, a
-        # token's over the 10240 of its 4 hidden rows (one RMS over the 4 streams)
-        if c.wave == 0:
-            e = c.lane
-            hid = e >= S
-            p0 = hid.select(
-                n_ewr + fx.min(e - S, S - 1) * TOK_WR, fx.min(e, S - 1) * ROW_WR
-            )
-            pw = []
-            for i in range_constexpr(TOK_WR // 4):
-                v = fx.Vector(
-                    fx.ptr_load(c.xs + (PART + p0 + 4 * i), result_type=c.v4f)
-                )
-                pw += [v[x] for x in range(4)]
-            s_row = pw[0]
-            for i in range_constexpr(1, ROW_WR):
-                s_row = s_row + pw[i]
-            s_more = pw[ROW_WR]
-            for i in range_constexpr(ROW_WR + 1, TOK_WR):
-                s_more = s_more + pw[i]
-            mean = hid.select((s_row + s_more) / float(HC_DIM), s_row / float(HIDDEN))
-            rs = fx.Float32(1.0) / fmath.sqrt(mean + EPS)
-            fx.ptr_store(rs, c.xs + (e < 2 * S).select(RSTD + e, DUMP + e))
-            if const_expr(rstd_out is not None):
-                if e < 2 * S:  # a debug build: this lane condition waits
-                    bo.buffer_store(rs, rsrc(rstd_out), c.bid * (2 * S) + e)
-        c.barrier()
-        # ---- pass 2 (while the weights fly): the items normalized -> the LDS rows
-        rsv = []
-        for i in range_constexpr(-(-2 * S // 4)):
-            v = fx.Vector(fx.ptr_load(c.xs + (RSTD + 4 * i), result_type=c.v4f))
-            rsv += [v[x] for x in range(4)]
-        for j in range_constexpr(NRE):
-            ge = c.wave + j * WAVES
-            if ge < n_ewr:
-                t = ge // ROW_WR
-                at = (ge - t * ROW_WR) * (WAVE * 4) + c.lane * 4
-                _pass2(c, ews[j], _pick_u(t, rsv[0:S]), NW + at, ACT + t * stride + at)
-        for j in range_constexpr(NRH):
-            g = c.wave + j * WAVES
-            if g < n_hwr:
-                rho = g // ROW_WR  # the hidden row 4 t + b of the wave-round
-                t = g // TOK_WR
-                q4 = (c.tid + j * THREADS) * 4  # its items, as dwords of the 4 S rows
-                _pass2(
-                    c,
-                    hws[j],
-                    _pick_u(t, rsv[S : 2 * S]),
-                    NW + ROW_ITEMS * 4 + q4 - t * (HC * ROW_ITEMS * 4),
-                    ACT + S * stride + q4 + rho * (stride - ROW_ITEMS * 4),
-                )
-        c.barrier()
+        _stage_rows(c, chunks[0], ews, hws, nws, rstd_out)
         if const_expr(tune.marks):
             c.stamp(MTP_STAGED_POINT)
         # the weights' descriptor and address stay in their registers until here (a
@@ -471,48 +556,16 @@ def _mtp_fusion(c, base, mode, rstd_out, tune):
                     ].bitcast(fx.Float32)
                 ]
             )
-        # ---- the WMMAs of this wave's K part, then the cross-wave sums
-        acc = c.zero_acc(nct)
-        for s in range_constexpr(STEPS):
-            for ct in range_constexpr(nct):
-                # a column past the GEMM's rows reads the next LDS row (its result is
-                # never read): no two lanes of a half on one LDS bank
-                col = fx.min(c.m + 16 * ct, nrow - 1) if tune.clamp else c.m + 16 * ct
-                w0 = ACT + (row0 + col) * stride + (part * STEPS + s) * 16 + c.h * 8
-                bv = _bf16x16(
-                    fx.Vector(fx.ptr_load(c.xi + w0, result_type=c.v4i)),
-                    fx.Vector(fx.ptr_load(c.xi + (w0 + 4), result_type=c.v4i)),
-                )
-                acc[ct] = _wmma(_bf16x16(ws[s][0], ws[s][1]), bv, acc[ct])
-        c.store_acc(acc, 0, nct)
-        c.barrier()
-        if const_expr(tune.marks):
-            c.stamp(MTP_MMA_POINT)
-        # ---- a thread an output element (column 4 t + b, weight row): half the path
-        # of a thread a pair. The odd row of a pair comes from the neighbour lane
-        nel = 16 * HC * S
-        for q0 in range_constexpr(0, nel, THREADS):
-            if c.wave * WAVE + q0 < nel:
-                col = (c.tid + q0) // 16  # = 4 t + b
-                t = col // HC
-                br = col % HC
-                r = c.m
-                ye = bf16_round(c.red_rows(0, KS, r, t, 0, nct))
-                yh = bf16_round(c.red_rows(KS, KS, r, col, 0, nct))
-                o = bf16_round(ye + yh)
-                o_odd = xshfl(o, 1)
-                if (c.lane & 1) == 0:
-                    c.put_bf(
-                        c.mb(0, "mtp_h"),
-                        t * (HC_DIM // 2) + br * (HIDDEN // 2) + rg * 8 + (r >> 1),
-                        o,
-                        o_odd,
-                        split=False,  # 16 lanes x 8 B
-                    )
-                # the tile's 16 rows of a column are the 16 lanes of a wave half
-                ss = butterfly(o * o, (8, 4, 2, 1))
-                if r == 0:
-                    c.put(c.mb(0, "mtp_ssq"), col * LY.NPART + rg, ss, split=False)
+        for i in range_constexpr(len(chunks)):
+            # the next chunk's rows are in flight while this one is computed and
+            # published; its rows take this one's place in the LDS after the barrier of
+            # its first pass
+            more = i + 1 < len(chunks)
+            if const_expr(more):
+                ews, hws = _issue_rows(c, chunks[i + 1], emb_addr, hin_addr, tb)
+            _fuse_rows(c, chunks[i], ws, rg, part, rows[i], tune.clamp, tune.marks)
+            if const_expr(more):
+                _stage_rows(c, chunks[i + 1], ews, hws, [], rstd_out)
         c.stamp(MTP_POINT)
 
 

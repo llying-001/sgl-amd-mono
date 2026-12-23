@@ -17,6 +17,7 @@ for S = 4 and 8 rows: a 100K context (512 blocks = 2048 tokens a row), contexts 
 than a chunk, the four alignments of the step inside a block of 4 (in-step tokens in a
 selected block or in the tail), two requests of different lengths on pools past 4 GiB, pad
 requests; eager and from a CUDA graph (replayed with the same and with new inputs).
+Each on bf16 and on FP8 K / V pools (SGLang's own ops read either).
 ``og_amax`` is the exact max |og| of every merge task; nothing else is written. The
 latency from the selection's arrival to the last ``og`` store is measured inside a graph
 replay with the in-kernel clock.
@@ -58,6 +59,8 @@ CASES = [
     ("S8-1500+40", [1500, 40], 0, False, 1.0),
     ("S8-3001+pad", [3001], 1, False, 1.0),
     ("S8-7+pad", [7], 1, False, 1.0),
+    ("S12-100k+8130+40", [100000, 8130, 40], 0, False, 1.0),
+    ("S16-100k+8131+1500+pad", [100000, 8131, 1500], 1, True, 1.0),
 ]
 
 _launches = {}
@@ -72,35 +75,38 @@ def _launch(R, L=4, **kw):
     return _launches[key]
 
 
-def _case(contexts, pads, big, qscale, seed=0):
+def _case(contexts, pads, big, qscale, seed=0, kv_fp8=False):
     from s8 import fixture as F
 
-    return F.make_case(contexts, pads=pads, big=big, qscale=qscale, seed=seed)
+    return F.make_case(
+        contexts, pads=pads, big=big, qscale=qscale, seed=seed, kv_fp8=kv_fp8
+    )
+
+
+kv_dtypes = pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "kv8"])
 
 
 @needs_gpu
+@kv_dtypes
 @pytest.mark.parametrize(
     "name,contexts,pads,big,qscale", CASES, ids=[c[0] for c in CASES]
 )
 def test_og_matches_the_references_eager_and_in_a_graph(
-    name, contexts, pads, big, qscale
+    name, contexts, pads, big, qscale, kv_fp8
 ):
     from s8 import fixture as F
     from s8 import runner as RN
 
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 
-    cs = _case(contexts, pads, big, qscale)
+    cs = _case(contexts, pads, big, qscale, kv_fp8=kv_fp8)
     ref = F.refs(cs)
     sgl = F.ref_sglang(cs)
     F.poison_new_slots(cs)
-    ksum, vsum = (
-        cs.kbuf.view(torch.int16).sum(dtype=torch.int64),
-        cs.vbuf.view(torch.int16).sum(dtype=torch.int64),
-    )
+    ksum, vsum = F.pool_sum(cs.kbuf), F.pool_sum(cs.vbuf)
     b = RN.Bound(cs)
     h = b.host
-    launch = _launch(cs.R)
+    launch = _launch(cs.R, kv_fp8=kv_fp8)
     tag = b.run(launch)
     og, amax = b.outputs(tag)
     res = RN.check(cs, og, amax, ref, sgl, label=name)
@@ -112,8 +118,7 @@ def test_og_matches_the_references_eager_and_in_a_graph(
     for region in ("q", "kvnew", "qp", "sel"):
         pass  # inputs: republished below with their own tags
     assert int((h.region(0, "og_amax")[:, 1] == tag).sum()) == b.amax.numel()
-    assert bool(cs.kbuf.view(torch.int16).sum(dtype=torch.int64) == ksum)
-    assert bool(cs.vbuf.view(torch.int16).sum(dtype=torch.int64) == vsum)
+    assert bool(F.pool_sum(cs.kbuf) == ksum) and bool(F.pool_sum(cs.vbuf) == vsum)
     # ---- CUDA graph: the same inputs replay bitwise; new inputs give the new result
     graph = h.capture(
         launch, before=lambda: b.publish(tag=h.tag_dev()), after=b.collect
@@ -131,6 +136,8 @@ def test_og_matches_the_references_eager_and_in_a_graph(
     cs.gate = (torch.randn(cs.S, F.QH, F.HD, generator=g) * 2.0).to(torch.bfloat16)
     cs.knew = torch.randn(cs.S, F.KVH, F.HD, generator=g).to(torch.bfloat16)
     cs.vnew = torch.randn(cs.S, F.KVH, F.HD, generator=g).to(torch.bfloat16)
+    if kv_fp8:  # what the cache keeps of them
+        cs.knew, cs.vnew = (x.to(F.FP8).to(F.BF16) for x in (cs.knew, cs.vnew))
     b.q.copy_(cs.q.reshape(-1))
     b.qp.copy_(F.qp_image(cs).reshape(-1))
     b.kvnew.copy_(F.kvnew_image(cs).reshape(-1))
@@ -145,7 +152,7 @@ def test_og_matches_the_references_eager_and_in_a_graph(
 # ---------------------------------------------------------------- SGLang's recorded steps (B2's fixtures and oracle)
 ORACLE = [
     (name, kind)
-    for name in ("r1", "r2")
+    for name in ("r1", "r2", "r3", "r4")
     for kind in ("verify", "draft_extend", "draft_decode")
 ]
 
@@ -154,6 +161,7 @@ def _oracle_exact(bench):
     """(og_exact [n, 24, 256] float64, the bound's scale sigmoid(gate) * A, real-row mask [n]) of a
     recorded step: the exact softmax over the oracle's token lists on SGLang's pools after the
     forward (this step's K / V stored)."""
+    from qwen38_gfx1250.reference import kv_rows
     from s8 import fixture as F
 
     t, b, post, P = bench.t["qsa"], bench.batch, bench.post, bench.P
@@ -166,9 +174,8 @@ def _oracle_exact(bench):
         tok = t["tokens"][r].long()
         tok = tok[(tok >= 0) & (tok <= b.positions[r])]
         slots = post["req_to_token"][rows[r], tok].long()
-        o, a, _ = F.exact_row(
-            q[r], post[P + "k"][slots].cpu(), post[P + "v"][slots].cpu()
-        )
+        k, v = (kv_rows(post[P + x], slots).cpu() for x in "kv")
+        o, a, _ = F.exact_row(q[r], k, v)
         og.append(o * sig[r])
         scale.append(a * sig[r])
     return torch.stack(og), torch.stack(scale), (rows > 0).cpu()
@@ -239,18 +246,19 @@ def _oracle_inputs(kind):
 
 
 @needs_gpu
+@kv_dtypes
 @pytest.mark.parametrize("name,kind", ORACLE, ids=[f"{n}-{k}" for n, k in ORACLE])
-def test_og_on_sglangs_recorded_steps(name, kind):
+def test_og_on_sglangs_recorded_steps(name, kind, kv_fp8):
     """B2's fixtures: steps SGLang itself ran on the tiny model (contexts of 32.8K and 9K tokens: 512
-    blocks a row), inputs published from the oracle, og against SGLang's forward; eager, then from a
-    CUDA graph replayed on the following recorded steps."""
+    blocks a row), inputs published from the oracle, og against SGLang's forward (``kv8``: its
+    operators on FP8 pools); eager, then from a CUDA graph replayed on the following recorded steps."""
     pytest.importorskip("qwen38_gfx1250.mailbox_host")
     from qwen38_gfx1250.conftest import load_fixture
     from qwen38_gfx1250.mailbox_host import StageBench, decode
 
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 
-    fx = load_fixture(name)
+    fx = load_fixture(name, kv_fp8=kv_fp8)
     steps = fx.steps(kind)
     inputs = _oracle_inputs(kind)
     for step in steps[:3]:
@@ -328,8 +336,9 @@ def test_task_maps_cover_every_task_once_on_one_die_a_row():
 
 @needs_gfx1250_compiler
 def test_code_has_no_spills_and_fits_the_registers():
-    """The R = 1 and R = 2 launches: at most 256 VGPRs, nothing spilled to scratch memory."""
+    """The launches of 1 to 4 requests on either K / V pool: at most 256 VGPRs, nothing spilled to scratch memory."""
     import inspect
+    import itertools
     import re
     import subprocess
     import tempfile
@@ -337,8 +346,8 @@ def test_code_has_no_spills_and_fits_the_registers():
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
-    for R in (1, 2):
-        launch = _launch(R)
+    for R, kv_fp8 in itertools.product((1, 2, 3, 4), (False, True)):
+        launch = _launch(R, kv_fp8=kv_fp8)
         names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
         cf = flyc.compile(
             launch, *([0] * len(names)), fx.Stream(None), compile_only=True
@@ -359,7 +368,7 @@ def test_code_has_no_spills_and_fits_the_registers():
             k: int(re.search(rf"\.{k}:\s+(\d+)", notes).group(1))
             for k in ("vgpr_count", "vgpr_spill_count", "private_segment_fixed_size")
         }
-        print(f"R={R}", got)
+        print(f"R={R} kv_fp8={kv_fp8}", got)
         assert (
             got["vgpr_count"] <= 256
             and got["vgpr_spill_count"] == 0

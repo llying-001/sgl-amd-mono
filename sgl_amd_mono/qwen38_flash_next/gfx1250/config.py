@@ -92,6 +92,9 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # SGLang's shared draft QSA row stride in int32 elements. Zero means that
     # SGLang did not enable MTP index sharing for this step.
     mtp_index_stride: int = 0
+    # SGLang's K / V cache is FP8 E4M3 (--kv-cache-dtype fp8_e4m3), one byte an element,
+    # not bf16; the index keys (ring and compressed) are bf16 either way
+    kv_fp8: bool = False
 
     def __post_init__(self) -> None:
         kinds = self.layers

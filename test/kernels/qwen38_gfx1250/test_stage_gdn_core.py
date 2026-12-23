@@ -84,7 +84,9 @@ def _check(case, c, what, step=None):
 # ---------------------------------------------------------------- B2's oracle: SGLang's steps
 ORACLE_IN = ("ip",)  # what the stage polls: SGLang's packed in_proj output
 ORACLE_OUT = ("og", "og_amax")  # what it publishes
-FIXTURES = pytest.mark.parametrize("name", ["r1", "r2"], ids=["S4", "S8"])
+FIXTURES = pytest.mark.parametrize(
+    "name", ["r1", "r2", "r3", "r4"], ids=["S4", "S8", "S12", "S16"]
+)
 
 
 def _bench(fx, index, layer, stamps=False):
@@ -193,7 +195,7 @@ def test_oracle_time_in_replay(fixture_of, name, record_property):
 
 
 # ---------------------------------------------------------------- the reference is SGLang
-@pytest.mark.parametrize("R", [1, 2, 3, 6])
+@pytest.mark.parametrize("R", [1, 2, 3, 4, 6])
 def test_reference_is_sglang_bitwise(dev, R):
     """R = 3 and 6: SGLang's gated norm runs 2 and 4 rows a program there (another sum tree)."""
     _, pr, _ = _mods()
@@ -213,10 +215,19 @@ def test_reference_is_sglang_bitwise(dev, R):
 # ---------------------------------------------------------------- the stage, eager
 @pytest.mark.parametrize(
     "R,dedup",
-    [(1, True), (2, True), (1, False), (3, True), (5, True), (6, True), (8, True)],
+    [
+        (1, True),
+        (2, True),
+        (1, False),
+        (3, True),
+        (4, True),
+        (5, True),
+        (6, True),
+        (8, True),
+    ],
 )
 def test_core_eager(dev, R, dedup):
-    """S = 4 and 8, the dense conv-window layout, S = 12 (SGLang's other norm tree), 20 (240
+    """S = 4 and 8, the dense conv-window layout, S = 12 and 16 (SGLang's other norm tree), 20 (240
     CTAs), 24 and 32 (two units a CTA)."""
     ch, pr, _ = _mods()
     key = ch.make_key(R, dedup=dedup)
@@ -246,7 +257,7 @@ def test_core_pad_request(dev, map_i64):
     _check(case, c, f"pad request map_i64={map_i64}")
 
 
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4])
 def test_core_inputs_arrive_during_the_launch(dev, R):
     """The ip pairs are stored by other CTAs while the core waits (its polls re-poll)."""
     ch, pr, _ = _mods()
@@ -261,7 +272,7 @@ def test_core_inputs_arrive_during_the_launch(dev, R):
 
 
 # ---------------------------------------------------------------- CUDA-graph replay
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4])
 def test_core_graph_replay(dev, R):
     ch, pr, _ = _mods()
     key = ch.make_key(R)
@@ -309,7 +320,7 @@ def _replays(case, g, n, cold, big):
     ]
 
 
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4])
 def test_core_latency(dev, R):
     """Stage latency inside a graph replay, from the in-kernel clock (99.85 MHz). The inputs are
     stored by producer CTAs during the launch and the outputs polled by consumer CTAs. Critical
@@ -351,7 +362,7 @@ def test_core_latency(dev, R):
 
 
 # ---------------------------------------------------------------- the code object
-@pytest.mark.parametrize("R", [1, 2, 3, 8])
+@pytest.mark.parametrize("R", [1, 2, 3, 4, 8])
 def test_core_code_object(R, tmp_path):
     """At most 256 VGPRs, nothing spilled, only LDS barriers (no ``s_wait_loadcnt`` /
     ``s_wait_storecnt`` in front of a barrier: ``gpu.barrier()`` would drain the loads and the

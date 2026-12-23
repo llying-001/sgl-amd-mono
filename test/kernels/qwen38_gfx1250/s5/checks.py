@@ -2,7 +2,6 @@
 """Comparisons of a ``stage_down`` launch's outputs with S5's reference (host side)."""
 
 import torch
-
 from s5 import reference
 
 HC, HIDDEN, NPART, GATE_SLOT = reference.HC, reference.HIDDEN, 160, 9

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Development: run the two stages apart and localize a mismatch.
 
+Arguments: contexts, pad requests, ``kv8`` for FP8 K / V pools.
+
 1. ``stage_qsa_attn`` alone: the published P / (m, l) against the host's;
 2. ``stage_qsa_merge`` alone on the host's P / (m, l): og against the chunked reference;
 3. both."""
@@ -16,7 +18,6 @@ sys.path.insert(
 import sys
 
 import torch
-
 from s8 import build as B
 from s8 import fixture as F
 from s8 import runner as RN
@@ -49,7 +50,8 @@ def summarize(name, got, want, coords):
 def main():
     ctx = [int(x) for x in (sys.argv[1] if len(sys.argv) > 1 else "200").split(",")]
     pads = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-    cs = F.make_case(ctx, pads=pads, seed=1)
+    kv_fp8 = len(sys.argv) > 3 and sys.argv[3] == "kv8"
+    cs = F.make_case(ctx, pads=pads, seed=1, kv_fp8=kv_fp8)
     ref = F.refs(cs)
     P, M, Ls = F.expected_part(cs)
     F.poison_new_slots(cs)
@@ -59,7 +61,7 @@ def main():
     # ---- 1. attn alone
     b.publish()
     tag = h.tag()
-    h.run(B.build(cs.R, cs.L, which="attn"))
+    h.run(B.build(cs.R, cs.L, which="attn", kv_fp8=kv_fp8))
     assert h.error_words() == [0, 0, 0], h.error_words()
     words = h.region(0, "part").reshape(-1).cpu()
     gotP, gotML, mltag = F.part_parse(cs, words)
@@ -96,7 +98,7 @@ def main():
     tag = h.tag()
     img = F.part_image(cs, P, M, Ls, tag).to(cs.dev)
     h.region(0, "part").reshape(-1)[: img.numel()] = img
-    h.run(B.build(cs.R, cs.L, which="merge"))
+    h.run(B.build(cs.R, cs.L, which="merge", kv_fp8=kv_fp8))
     b.collect()
     print(
         "merge alone: error words",
@@ -115,7 +117,7 @@ def main():
     print("amax equal:", bool(torch.equal(am, want)), flush=True)
     h.next_step()
     # ---- 3. both
-    tag = b.run(B.build(cs.R, cs.L))
+    tag = b.run(B.build(cs.R, cs.L, kv_fp8=kv_fp8))
     og = b.og.view(S, 24, 256).cpu()
     print(
         "both: og pairs written", float((b.og_tags == tag).float().mean()), flush=True

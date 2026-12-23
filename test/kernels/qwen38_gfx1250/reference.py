@@ -26,6 +26,7 @@ SGLang's forward writes them:
     L<i>.iconv    bf16 [rows, 4, 10240, 3] (a strided view of [rows, 10240, 6])
     L<i>.issm     bf16 [rows, 4, 48, 128, 128]
     L<i>.k / .v   bf16 [kv slots, 2, 256]         L<i>.ring   bf16 [req slots * 8, 1, 128]
+                  (float8_e4m3fn under --kv-cache-dtype fp8_e4m3)
     L<i>.comp     bf16 [kv slots / 4, 1, 128]     rope_pos    int64 [req slots * 8, 3]
     short_conv    bf16 [slots, 10240, 9]          short_conv_ist bf16 [rows, 4, 10240, 9]
     ngram_ctx     int64 [slots, 2]                ngram_ictx  int64 [rows, 4, 2]
@@ -91,7 +92,7 @@ RING, RATIO, BLOCK_TOPK, TOKEN_TOPK = 8, 4, 512, 2048
 COMP_PAGE = 16  # compressed slots a 64-token KV page
 ROTARY_DIM, MROPE_SECTION = 64, (11, 11, 10)
 NGRAM_HEADS, NGRAM_DIM, PLE_DILATION, PLE_STATE = 16, 160, 3, 9
-BF16 = torch.bfloat16
+BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
 
 
 @dataclass
@@ -655,10 +656,17 @@ def qsa_expand(blocks: torch.Tensor, batch: Batch) -> torch.Tensor:
 
 def qsa_store_kv(k: torch.Tensor, v: torch.Tensor, pools: dict, P: str, batch: Batch):
     """Write the rows' K / V to the KV cache at ``out_cache_loc`` (slot 0, the
-    reserved padding slot, is skipped) (``store_cache``)."""
+    reserved padding slot, is skipped) (``store_cache``; an FP8 cache:
+    ``MHATokenToKVPool.set_kv_buffer``'s ``_fp8_store_kv``, cast and write in one)."""
     from sglang.kernels.ops.kvcache.kvcache import store_cache
 
     kc, vc = pools[P + "k"], pools[P + "v"]
+    if kc.dtype == FP8:
+        from sglang.srt.mem_cache.memory_pool import _fp8_store_kv
+
+        k, v = (x.view(-1, ATT_KV_HEADS, ATT_D) for x in (k, v))
+        _fp8_store_kv(k, v, kc, vc, batch.out_cache_loc)
+        return
     store_cache(
         k,
         v,
@@ -671,6 +679,14 @@ def qsa_store_kv(k: torch.Tensor, v: torch.Tensor, pools: dict, P: str, batch: B
         size_limit=kc.shape[0],
         reserved_skip_index=0,
     )
+
+
+def kv_rows(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Rows ``slots`` of a K or V cache as the attention reads them: bf16 (an FP8
+    cache's values are exact in bf16)."""
+    if cache.dtype != FP8:
+        return cache[slots]
+    return cache.view(torch.uint8)[slots].view(FP8).to(BF16)
 
 
 def qsa_attention(q, tokens: torch.Tensor, pools: dict, P: str, batch: Batch):
@@ -1147,10 +1163,14 @@ def layer_regions(t: dict, batch: Batch, W=None, prefix: str = "", post=None, P:
                 note="qkv_proj alone, columns [0, 13312) of each row",
             )  # fmt: skip
         R["q"] = Expect(q["q"], "ulp", ULP, note="q: Gemma norm + RoPE, [n, 24 x 256]")
+        kv = torch.cat([q["k"], q["v"]], dim=-1)
+        if post is not None and post[P + "k"].dtype == FP8:
+            # SGLang's attention reads this step's tokens back from the FP8 cache
+            kv = kv.to(FP8).to(BF16)
         R["kvnew"] = Expect(
-            torch.cat([q["k"], q["v"]], dim=-1), "ulp", ULP,
+            kv, "ulp", ULP,
             note="[k 2 x 256 (norm + RoPE) | v 2 x 256 (the GEMM's bits)]: what "
-            "the KV cache gets at out_cache_loc",
+            "the KV cache gets at out_cache_loc (an FP8 cache: the values it keeps)",
         )  # fmt: skip
         R["og"] = Expect(q["og"], "ulp", ULP, note="attention * sigmoid(gate): the o_proj input")  # fmt: skip
         R["og_amax"] = Expect(

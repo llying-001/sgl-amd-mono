@@ -84,13 +84,15 @@ def build(
     reuse: bool = False,
     detail: bool = False,
     fused=None,
+    kv_fp8: bool = False,
 ):
     """The launcher of [attn][merge] (``which``: "both" | "attn" | "merge") on layer 0. ``reuse``: a
     draft decode launch (L = 1) that reuses SGLang's shared MTP selection instead of ``sel``.
-    ``fused``: force the fused tasks (S > 4's default) on or off; one stage alone is never fused.
+    ``kv_fp8``: on an FP8 K / V pool. ``fused``: force the fused tasks (S > 4's default) on or off; one stage alone is never fused.
     ``stamps``: the stages' end points only (a clock read costs time when every CTA reads at
     once, and a barrier waits for the stamping wave); ``detail``: every hook point, from two waves."""
     kw = dict(mtp_index_stride=MTP_STRIDE, first_src="mtp") if reuse else {}
+    kw["kv_fp8"] = kv_fp8
     fz = which == "both" and (R * L > 4 if fused is None else bool(fused))
 
     @flyc.jit
