@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The hand-offs as FP8 codes (``layout.og_codes``) on the CPU: the kernel's own producer and
-consumer code on ``lane_sim``'s 32-lane model, every wave that takes part in one launch.
+"""The hand-offs as FP8 codes (``layout.og_codes``, ``layout.mixx_codes``) on the CPU: the
+kernel's own producer and consumer code on ``lane_sim``'s 32-lane model, every wave that takes
+part in one launch.
 
 Whatever order the waves run in: each pair has one writer, every pair a consumer waits for (its
 gate's sample too) gets written, nobody deadlocks, and what lands in a consumer CTA's LDS is
@@ -18,6 +19,7 @@ from qwen38_gfx1250.reference import fp8_codes_ref
 from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx1250.config import MonoBuild
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import gdn_core as GC
+from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import proj as PJ
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
 
@@ -48,9 +50,13 @@ def _regions(key, *names):
     return {n: LS.Region(pairs[n]) for n in names}
 
 
-def _staging(key, regions, M, name, args, want, stride, bids, nsw):
-    """The staging waves of the CTAs ``bids`` (+ the check of what they left in LDS)."""
-    P = LS.load(PJ, ["_stage_codes"], _gate=LS.gate, **LS.kernel_math())
+def _staging(key, regions, M, name, args, want, stride, bids, nsw, five=None):
+    """The staging waves of the CTAs ``bids`` (+ the check of what they left in LDS).
+    ``five``: they are in_proj's, 6 or 8."""
+    names = ["_code_rounds", "_stage_codes"]
+    P = LS.load(PJ, names, _gate=LS.gate, **LS.kernel_math())
+    deal = (nsw,) if five is None else (None,)
+    five = five if five is None else LS.V(five)
     S = key.nreq * key.ntok
     waves, checks = [], []
     for bid in bids:
@@ -60,7 +66,9 @@ def _staging(key, regions, M, name, args, want, stride, bids, nsw):
 
             def run(c=c, sw=sw):
                 c.barriers = 0
-                P._stage_codes(c, c.mb(0, name), *args, sw, nsw, (M.ACT, stride))
+                P._stage_codes(
+                    c, c.mb(0, name), *args, sw, *deal, (M.ACT, stride), five
+                )
                 assert c.barriers == 1
 
             waves.append(run)
@@ -137,6 +145,109 @@ def _qsa_waves(key, regions, M, og):
     return waves
 
 
+def _mixx_staging(key, regions, M, x, bids=(0, 1, 38, 255)):
+    """in_proj's / qsa_proj's staging waves: 8, or 6 on a CTA with a fifth tile."""
+    S = key.nreq * key.ntok
+    args = (LY.MIXX_CODES, LY.mixx_code, lambda t: LY.mixx_scale(S, t))
+    stride, waves, checks = LY.act_stride8(2560), [], []
+    for five in (False, True):
+        cta = [b + 1000 * five for b in bids]  # (distinct writers)
+        w, k = _staging(
+            key, regions, M, "a.mixx", args, fp8_codes_ref(x), stride, cta, 6 if five else 8, five
+        )  # fmt: skip
+        waves, checks = waves + w, checks + k
+    return waves, checks
+
+
+def _up_waves(key, regions, M, x, dies=1):
+    """The 16 waves of the 40 up tasks (of either die, each for half of the rows) from their
+    columns' fp32 values on; + their CTAs' barriers, + the check of the LDS they used."""
+    names = ["_up_codes"]
+    X = LS.load(MX, names, **{**LS.kernel_math(), "bf16_pair": LS.bf16_pair})
+    S, waves, ctas, checks = x.shape[0], [], [], []
+    v = x.numpy()
+    for die in range(dies):
+        g = MX.mix_geom(S // dies)
+        g.ROWS, g.T0 = S, die * g.S
+        for u in range(MX.UP_TASKS):
+            lds, cta = _lds(M), LS.Cta()
+            for wave in range(16):
+                cg = u * 16 + wave
+                n = LS.LANE % 16
+                row = v[g.T0 + np.minimum(n, g.S - 1), 4 * cg : 4 * cg + 4]
+                row = np.where(
+                    (n < g.S)[:, None], row, np.float32(1e30)
+                )  # no such rows
+                c = LS.Ctx(key, M, regions, lds, die * 128 + u, wave, cta=cta)
+                y = [LS.V(row[:, e]) for e in range(4)]
+
+                def run(c=c, g=g, u=u, cg=cg, y=y):
+                    c.barriers = 0
+                    X._up_codes(c, g, c.mb(0, "a.mixx"), u, cg, LS.V(True), y)
+                    assert c.barriers == 2
+
+                waves.append(run)
+            ctas.append(cta)
+
+            def check(lds=lds):
+                # nothing that the next stage writes ahead of its first barrier
+                used = np.nonzero(lds != _lds(M)[0])[0]
+                assert used.min() >= M.OUTS and used.max() < M.ACT
+
+            checks.append(check)
+    return waves, ctas, checks
+
+
+@pytest.mark.parametrize("peak", ["any", "first", "last"])
+@pytest.mark.parametrize("R,L,dies", [(2, 4, 1), (3, 4, 1), (4, 4, 1), (4, 4, 2), (5, 1, 1), (3, 3, 1)])  # fmt: skip
+def test_mixx_codes(R, L, dies, peak):
+    key = MonoBuild(plan="gdn", nreq=R, ntok=L, mixx_codes=True)
+    S, M = R * L, LY.lds_map(R * L)
+    assert LY.mixx_codes(key) and not LY.og_codes(key)
+    # fp32 values: the codes are those of their bf16 roundings
+    g = torch.Generator().manual_seed(S)
+    x32 = _rows(S, 2560, seed=S, peak=peak).float()
+    x32 = x32 * (1 + 2**-9 * torch.rand(x32.shape, generator=g))
+    x = x32.to(torch.bfloat16)
+    regions = _regions(key, "a.mixx")
+    readers, checks = _mixx_staging(key, regions, M, x)
+    ups, ctas, more = _up_waves(key, regions, M, x32, dies)
+    waves = readers + ups
+    if S > 8:
+        random.Random(S).shuffle(waves)
+    LS.run_waves(waves, [*regions.values(), *ctas])
+    r = regions["a.mixx"]
+    top = x.float().abs().view(S, 40, 64).amax(-1).reshape(-1)
+    at = S * 642
+    assert torch.equal(
+        torch.from_numpy(r.val[at : at + 40 * S].copy()).view(torch.float32), top
+    )
+    for p in range(at, at + 40 * S):
+        r.by.pop(p)
+    _check_region(r, *fp8_codes_ref(x))
+    for check in checks + more:
+        check()
+
+
+@pytest.mark.parametrize("S", range(5, 17))
+def test_in_proj_staging_deals_the_loads_evenly(S):
+    """Every two-pair load of the rows on one thread, at most one more on some than on others,
+    and nothing but whole rounds ahead of the rounds of ``five`` CTAs only."""
+    P = LS.load(PJ, ["_code_rounds"])
+    for five, nthr in ((False, 256), (True, 192)):
+        rounds, more, at = P._code_rounds(S, LY.MIXX_CODES, None, LS.V(five))
+        seen, held = [], np.zeros(nthr, int)
+        for w in range(nthr // 32):
+            pc = LS.V(w * 32 + LS.LANE)
+            for js in (rounds, more if five else []):
+                for ok, t, i in at(pc, js) if js else []:
+                    on = np.ones(32, bool) if ok is None else ok.a
+                    seen += list(zip(t.a[on], i.a[on]))
+                    held[w * 32 + np.nonzero(on)[0]] += 1
+        assert sorted(seen) == [(t, 2 * i) for t in range(S) for i in range(320)]
+        assert held.max() - held.min() <= 1 and held.sum() == 320 * S
+
+
 def _check_region(region, codes, scale, tag=77):
     """The region holds the reference's codes and scales, each written once, and no more."""
     S, n = codes.shape
@@ -199,11 +310,20 @@ def test_the_model_sees_a_deadlock_and_a_second_writer():
     again = _gdn_waves(key, regions, M, og)[0]
     with pytest.raises(AssertionError, match="second writer"):
         LS.run_waves(waves + [again], regions.values())
+    # one up task of the mixer is missing; one of its waves is
+    key = MonoBuild(plan="gdn", nreq=2, ntok=4, mixx_codes=True)
+    x = _rows(8, 2560, seed=3).float()
+    for drop in (16, 1):
+        regions = _regions(key, "a.mixx")
+        ups, ctas, _ = _up_waves(key, regions, M, x)
+        with pytest.raises(AssertionError, match="deadlock"):
+            LS.run_waves(ups[:-drop], [*regions.values(), *ctas])
 
 
 @pytest.mark.parametrize("R,L,on", [(1, 4, False), (2, 4, True), (3, 4, True), (4, 4, True), (5, 4, False),
                                     (4, 1, False), (5, 1, True), (4, 2, True), (8, 4, False)])  # fmt: skip
-def test_the_option_takes_5_to_16_rows(R, L, on):
+def test_the_options_take_5_to_16_rows(R, L, on):
     kw = {"plan": "qsa", "nreq": R, "ntok": L}
-    assert LY.og_codes(MonoBuild(**kw, og_codes=True)) == on
-    assert not LY.og_codes(MonoBuild(**kw))
+    for name in ("og_codes", "mixx_codes"):
+        assert getattr(LY, name)(MonoBuild(**kw, **{name: True})) == on
+        assert not getattr(LY, name)(MonoBuild(**kw))

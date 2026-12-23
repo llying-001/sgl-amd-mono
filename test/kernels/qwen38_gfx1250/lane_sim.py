@@ -160,6 +160,13 @@ def cvt_pk_fp8_f32(ty, a, b, old, hi):
     return V(w.view(np.int32))
 
 
+def bf16_pair(a, b):
+    """Two fp32 rounded to a bf16 pair word (nearest even, ``a`` in the low half)."""
+    v = np.stack([vec(a).a, vec(b).a], -1).astype(np.float32)
+    t = torch.from_numpy(v).to(torch.bfloat16).contiguous().view(torch.int32)
+    return V(t.numpy()[:, 0].copy())
+
+
 class Region:
     """A mailbox region: (value, tag) pairs and who wrote them."""
 
@@ -191,10 +198,19 @@ def gate(c, mb, pair, who):
         raise Pending
 
 
-class Ctx:
-    """What the hand-offs read of ``base.Ctx``, for one wave of one CTA."""
+class Cta:
+    """The LDS barriers of a CTA whose 16 waves all run: ``by``: who has arrived where."""
 
-    def __init__(self, key, M, regions, lds, bid, wave, tag=77):
+    def __init__(self):
+        self.by = {}
+
+
+class Ctx:
+    """What the hand-offs read of ``base.Ctx``, for one wave of one CTA. ``cta``: its
+    barriers hold the wave until the other 15 are there (without, they are counted)."""
+
+    def __init__(self, key, M, regions, lds, bid, wave, tag=77, cta=None):
+        self.cta = cta
         self.key, self.M, self.regions = key, M, regions
         self.bid, self.wave, self.tag = bid, wave, tag
         self.S, self.R, self.L = key.nreq * key.ntok, key.nreq, key.ntok
@@ -209,6 +225,11 @@ class Ctx:
     def barrier(self):
         _whole_wave("a barrier")
         self.barriers += 1
+        if self.cta is not None:
+            by = self.cta.by
+            by[self.barriers, self.wave] = True
+            if any((self.barriers, w) not in by for w in range(16)):
+                raise Pending
 
     def store(self, region, pair, word, tag, on):
         on = on & _masks[-1]
@@ -316,8 +337,9 @@ def kernel_math():
 
 def run_waves(waves, regions):
     """Run the callables ``waves`` until all have returned; each is started again from its top
-    after a ``Pending`` (they only store). A round in which none returns and nothing new is
-    written is a deadlock. -> the rounds it took."""
+    after a ``Pending`` (they only store). A round in which none returns, nothing new is
+    written to ``regions`` and no wave has come to another barrier (the ``Cta`` objects among
+    them) is a deadlock. -> the rounds it took."""
     left, rounds, state = list(waves), 0, None
     while left:
         rounds += 1
