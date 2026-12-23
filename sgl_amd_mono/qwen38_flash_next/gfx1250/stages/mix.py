@@ -32,7 +32,7 @@ A site is latency bound: streaming its 13 MB of weights is the small part, but a
 instruction rate does not depend on what the CTA's other 15 waves do, a hand-off
 between CTAs takes a round trip (on one cache die about half of that across) and
 a poll notices it up to one poll period later. So: ONE hand-off inside the site
-(down -> up), every task on die-ordered slots of one die (``placed(base, "die")``),
+(down -> up; past 8 rows a second one, below), every task on die-ordered slots of one die (``placed(base, "die")``),
 every task's weights requested before it polls, and the work of a task spread over all
 16 waves so that no wave's path is long.
 
@@ -55,7 +55,10 @@ suffice), and has the others ask for their own lines ahead of time (``mix_ahead`
   = one WMMA tile, K = 320 = 10 chained steps, 80 weight VGPRs in flight), 16 a CTA
   (40 CTAs). The CTA sums the 4 branch partials of every low-rank value itself
   (one poll round, a value a lane, two partials a load), SiLU, bf16 -> LDS: no
-  reducer and no second hand-off. The 4
+  reducer and no second hand-off. That is 10 KB of tagged partials a row and CTA, and
+  past 8 rows (``mix_geom.SUMS``) reading them takes longer than a hand-off: there the
+  branch-3 down task of a row tile polls the other three partials, sums, and publishes
+  tt; an up CTA reads an eighth of the bytes. The 4
   branches of an output column sit in one lane pair (l, l ^ 16), so the gate, the
   product with hn and the branch mean need no LDS: the wave that ran the WMMAs
   publishes ``mixx`` (and the final mixer's global ``x_out``).
@@ -64,7 +67,8 @@ Private layout of the site's mailbox regions (frozen sizes, ``layout.region_pair
 
 * ``mixd`` [10][S][320] pairs: pair ``4 (t 320 + i) + b`` = the fp32 down partial of
   branch b of low-rank value (t, i) (the 4 branches of a value side by side: an up
-  task loads two a load); slot 9, pairs ``(9 S + t) 320 + 160 + b`` = rstd[t, b]
+  task loads two a load). ``SUMS``: branches 0..2 only, and slot 4, pair
+  ``(4 S + t) 320 + i / 2`` = the bf16 pair tt[t, i], tt[t, i + 1]. Slot 9, pairs ``(9 S + t) 320 + 160 + b`` = rstd[t, b]
   (fp32; published by the down tasks of row tile 0, polled by the up tasks: both
   sides then norm with the same bits).
 * ``injp`` [10][S][4] pairs: slot s < 3 = fp32 inject partial of branch s, pair
@@ -73,6 +77,7 @@ Private layout of the site's mailbox regions (frozen sizes, ``layout.region_pair
 * ``mixx`` [S][1280] bf16 pairs: the block input x (the site's output).
 """
 
+from math import gcd
 from types import SimpleNamespace
 from typing import NamedTuple, Optional
 
@@ -86,8 +91,13 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+# the guarded poll loop and the masked loads' range, as ``base.Ctx.poll`` uses them
+from sgl_amd_mono.common.ops import ballot
+from sgl_amd_mono.common.sync import MASK_OOB, _spin_masked
+
 from .. import layout as LY
 from ..base import (
+    CM_DEV,
     THREADS,
     WAVE,
     WAVES,
@@ -145,7 +155,12 @@ RSTD_PAIR = HC_LOWRANK // 2  # first rstd pair of a row in ``mixd`` slot 9
 B_AHEAD = 6  # WMMA B operands read from LDS ahead of their WMMA (8 VGPRs each)
 HN_CHUNK = 10  # H quads a thread polls and norms a round (S <= 8: all of them)
 HN_LIVE = 15  # ... and two rounds together: LLVM has a round's loads out before the last stores
+# After this many H quads a thread is back at the same columns, HN_ROWS rows further on
+HN_PERIOD = Q_WAVE // gcd(Q_WAVE, WAVE)
+HN_ROWS = HN_PERIOD * WAVE // Q_WAVE
 TT_CHUNK = 5  # values (two loads each) a thread sums a poll round (S <= 8: all of them)
+TT_ROWS = 8  # up to here the up tasks sum the branches, past it the down side (``mix_geom.SUMS``)
+TT_SLOT = KS  # slot of ``mixd`` with the down side's tt, behind the partials' four
 UP_TASKS = -(-UP_GROUPS // WAVES)  # up tasks of a site: 16 wave tasks each
 LINE = 128  # bytes of an L2 line
 # cache policy of ``mix_ahead``'s prefetches: TH = 1, SCOPE = device. With TH = 0 a prefetch
@@ -199,6 +214,7 @@ def mix_geom(S: int, inject: bool = True, tiles: int = 1) -> SimpleNamespace:
     g.D = down_tasks(inject, tiles)  # down tasks: (rg // PER) * KS + branch
     g.U = UP_TASKS
     g.TASKS = g.D + g.U
+    g.SUMS = S > TT_ROWS  # the branch-3 down tasks sum the branches and publish tt
     # LDS (words): the accumulator exchange slots [ct] (below W0), then the work area
     assert tiles in (1, 2) and tiles * g.NCT <= LY.RED_SLOTS
     # (activation rows: 16 slots a column tile, rows >= S unwritten. A lane of a WMMA
@@ -289,13 +305,108 @@ def _norm_pair(h0, h1, w0, w1, r):
 
 
 # ====================================================================== down
-def hn_chunk(S: int) -> int:
-    """H quads a thread polls and norms a round in a launch of S rows."""
+def hn_folds(S: int, tiles: int) -> bool:
+    """Whether the down tasks take the H of 9 .. 16 rows in ONE poll round that loads again
+    only what is missing (``_poll_wave``), a thread's quads sharing the norm weights and
+    the addresses of the first HN_PERIOD. Measured at 12 and 16 rows: a site of one-tile
+    tasks gains 0.4 - 0.7 us; one with two tiles a task loses 0.2 - 0.4 us, and keeps
+    ``c.poll``'s rounds."""
+    return tiles == 1 and 8 < S <= 16 and S % HN_ROWS == 0
+
+
+def hn_chunk(S: int, fold: bool) -> int:
+    """H quads a thread polls and norms a round (``fold``: ``hn_folds``)."""
     ni = -(-S * Q_WAVE // WAVE)
+    if fold:
+        return ni
     return min(ni, HN_CHUNK) if ni <= HN_LIVE else HN_LIVE // 2
 
 
-def _hn_items(c, i0, i1):
+@flyc.jit
+def _reload(r, off, n, words, stale):
+    """The ``2 n`` words of a poll spec: loaded again on the lanes where ``stale``, into
+    the registers of the old ones."""
+    if stale:
+        words = fx.Vector(
+            bo.buffer_load(r, off, vec_width=2 * n, dtype=T.i32, cache_modifier=CM_DEV)
+        )
+    return words
+
+
+def _poll_wave(c, specs):
+    """``c.poll(specs)`` in one batch, whose wave waits as one and loads again only what
+    is not current yet.
+
+    Many rows make a re-poll of everything longer than the hand-off it waits for. Here
+    the pairs that are current stay in their registers. The loop's exit is wave-uniform, so a re-poll's words take the registers of the ones
+    before (a lane that left alone would keep its own: 4 VGPRs a two-pair spec more). A
+    lane that has nothing current yet re-polls only its last spec, as in ``c.poll``: every
+    lane has to need that one (no ``ok``)."""
+    tag, oob = c.tag, fx.Int32(MASK_OOB // 4)
+    oks = [sp[3] if len(sp) > 3 else None for sp in specs]
+    assert oks[-1] is None
+    rs = [rsrc(sp[0], MASK_OOB) for sp in specs]
+    offs = [fx.Int32(sp[1]) * 2 for sp in specs]
+
+    def unpack(v):
+        out, e = [], 0
+        for sp in specs:
+            out.append([v[e + q] for q in range(2 * sp[2])])
+            e += 2 * sp[2]
+        return out
+
+    def stale(ws):
+        """Of each spec: a pair the lane needs is not current yet."""
+        out = []
+        for w, ok in zip(ws, oks):
+            bad = w[1] != tag
+            for q in range(3, len(w), 2):
+                bad = bad | (w[q] != tag)
+            out.append(bad if ok is None else bad & ok)
+        return out
+
+    def load(prev):
+        words = []
+        if prev is None:
+            for sp, r, off, ok in zip(specs, rs, offs, oks):
+                w = fx.Vector(
+                    bo.buffer_load(
+                        r,
+                        off if ok is None else ok.select(off, oob),
+                        vec_width=2 * sp[2],
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                words += [w[q] for q in range(2 * sp[2])]
+            return fx.Vector.from_elements(words, fx.Int32)
+        ws = unpack(prev)
+        st = stale(ws)
+        some = None  # something of this lane is current
+        for w, bad, ok in zip(ws, st, oks):
+            cur = ~bad if ok is None else ~bad & ok
+            some = cur if some is None else some | cur
+        for k, (sp, w) in enumerate(zip(specs, ws)):
+            go = st[k] if k == len(specs) - 1 else st[k] & some
+            w = _reload(rs[k], offs[k], sp[2], fx.Vector.from_elements(w, fx.Int32), go)
+            words += [w[q] for q in range(2 * sp[2])]
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = None
+        for st in stale(unpack(v)):
+            bad = st if bad is None else bad | st
+        return ballot(bad) != 0
+
+    got = unpack(_spin_masked(load, pending, 1))
+    out = []
+    for w, ok in zip(got, oks):
+        vals = w[::2]
+        out.append(vals if ok is None else [ok.select(x, fx.Int32(0)) for x in vals])
+    return out
+
+
+def _hn_items(c, i0, i1, fold=False):
     """The H quads of rounds [i0, i1) of the down staging: lane -> (ok, row, quad of
     the branch) of round i. A wave stages the K range it multiplies itself (its 5
     steps = quads [40 w, 40 w + 40) of every row): item lane + 32 i of the wave's
@@ -303,20 +414,33 @@ def _hn_items(c, i0, i1):
     nw = c.S * Q_WAVE
     out = []
     for i in range(i0, i1):
+        if fold and i - i0 >= HN_PERIOD:
+            ok, t, it = out[i - i0 - HN_PERIOD]
+            out.append((ok, t + HN_ROWS, it))
+            continue
         ix = fx.min(c.lane + i * WAVE, nw - 1)
         t = ix // Q_WAVE
-        out.append((c.lane + i * WAVE < nw, t, c.wave * Q_WAVE + ix - t * Q_WAVE))
+        # (a multiple of HN_ROWS rows: every lane has an item in every round)
+        ok = None if fold else c.lane + i * WAVE < nw
+        out.append((ok, t, c.wave * Q_WAVE + ix - t * Q_WAVE))
     return out
 
 
-def _hn_wn(r_wn, k0, items):
+def _hn_wn(r_wn, k0, items, fold=False):
     """The norm weights (4 f32) of each item's elements."""
-    return [_quad_f32(_ld2(r_wn, k0 // 2 + it * 2)) for _, _, it in items]
+    own = items[:HN_PERIOD] if fold else items
+    ws = [_quad_f32(_ld2(r_wn, k0 // 2 + it * 2)) for _, _, it in own]
+    return [ws[i % len(ws)] for i in range(len(items))]
 
 
 def _hn_idx(k0, items):
     """Pair index of each item's first bf16 pair in the streams [S][5120 pairs]."""
     return [t * (HC_DIM // 2) + k0 // 2 + it * 2 for _, t, it in items]
+
+
+def _h_spec(haddr, ix, ok):
+    """The poll spec of an item: two bf16 pairs of the mailbox from pair ``ix``."""
+    return (haddr, ix, 2) if ok is None else (haddr, ix, 2, ok)
 
 
 def _hn_fetch(c, src, k0, items):
@@ -327,7 +451,7 @@ def _hn_fetch(c, src, k0, items):
         return [[hv[e] for e in range(4)] for hv in hvs]
     idx = _hn_idx(k0, items)
     if kind == "mb":
-        got = c.poll([(haddr, ix, 2, it[0]) for ix, it in zip(idx, items)], 24)
+        got = c.poll([_h_spec(haddr, ix, it[0]) for ix, it in zip(idx, items)], 24)
         return [_quad_f32(gw) for gw in got]
     r_h = rsrc(haddr)
     return [_quad_f32(_ld2(r_h, ix)) for ix in idx]
@@ -342,6 +466,13 @@ def _rstd_word(c, g, kind, t, br):
     return g.RSTD + t * WAVE + c.lane
 
 
+def _hn_put(c, g, t, it, hv, wn, r):
+    """HN[t][it] := the normed values of one item."""
+    o = g.HN + t * g.HN_STRIDE + it * 2
+    fx.ptr_store(_norm_pair(hv[0], hv[1], wn[0], wn[1], r), c.xs + o)
+    fx.ptr_store(_norm_pair(hv[2], hv[3], wn[2], wn[3], r), c.xs + (o + 1))
+
+
 @flyc.jit
 def _hn_store(c, g, kind, br, items, hvs, wns):
     """HN[t][quad] := the bf16 norm of the 4 elements ``hvs`` with norm weights
@@ -353,10 +484,11 @@ def _hn_store(c, g, kind, br, items, hvs, wns):
         ok, t, it = items[i]
         r = rs[i]
         hv, wn = hvs[i], wns[i]
-        if ok:
-            o = g.HN + t * g.HN_STRIDE + it * 2
-            fx.ptr_store(_norm_pair(hv[0], hv[1], wn[0], wn[1], r), c.xs + o)
-            fx.ptr_store(_norm_pair(hv[2], hv[3], wn[2], wn[3], r), c.xs + (o + 1))
+        if const_expr(ok is None):
+            _hn_put(c, g, t, it, hv, wn, r)
+        else:
+            if ok:
+                _hn_put(c, g, t, it, hv, wn, r)
 
 
 @flyc.jit
@@ -366,16 +498,17 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
     a wave norms every row). "mb" / "global" sources: ONE poll round for the
     branch's sum-of-squares partials (a wave a row, a lane two partials a load) and
     the wave's part of H (a lane 4 elements a load; rounds past ``hn_chunk`` in
-    further polls, so the registers they hold stay bounded); "embed": the
+    further polls, so the registers they hold stay bounded: S > 16); "embed": the
     embedding rows. The tasks of row tile 0 publish rstd."""
     S = c.S
     kind = src[0]
     k0 = br * KSL
     ni = (S * Q_WAVE + WAVE - 1) // WAVE
-    n0 = hn_chunk(S)
-    items = _hn_items(c, 0, n0)
+    fold = hn_folds(S, g.PER)
+    n0 = hn_chunk(S, fold)
+    items = _hn_items(c, 0, n0, fold)
     # the norm weights of the thread's elements are requested before the poll
-    wns = _hn_wn(r_wn, k0, items)
+    wns = _hn_wn(r_wn, k0, items, fold)
     if const_expr(kind == "embed"):
         src_rstd(c, src, g.RSTD)  # ends with the barrier
         hvs = _hn_fetch(c, src, k0, items)
@@ -400,9 +533,12 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
             specs += [(saddr, sidx[j], 2, soks[j]) for j in range(len(sidx))]
         if const_expr(kind == "mb"):
             specs += [
-                (haddr, ix, 2, it[0]) for ix, it in zip(_hn_idx(k0, items), items)
+                _h_spec(haddr, ix, it[0]) for ix, it in zip(_hn_idx(k0, items), items)
             ]
-        got = c.poll(specs, 24) if specs else []
+        if const_expr(fold and kind == "mb"):
+            got = _poll_wave(c, specs)
+        else:
+            got = c.poll(specs, 24) if specs else []
         if const_expr(TL_ARR in tlp):
             c.stamp(tl + TL_ARR)
         if const_expr(skind == "mb"):
@@ -451,7 +587,9 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
 def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
     """The partials of row tile ``rg`` from exchange slot ``tile``: value v = (row t,
     weight row r) on thread v of the waves from ``wave0`` on (rounds of 512; a wave
-    without values skips): the fp32 sum over the 16 waves -> ``mixd`` pair 4 (t 320 + i) + br. The inject tile (4 rows): -> ``injp``
+    without values skips): the fp32 sum over the 16 waves -> ``mixd`` pair
+    4 (t 320 + i) + br (``g.SUMS``: the branch-3 task polls the three other partials,
+    sums in branch order and publishes tt instead). The inject tile (4 rows): -> ``injp``
     slot ``br``, and its branch-3 task polls the three other partials, sums in
     branch order and publishes the combine gate."""
     S, nct = c.S, c.NCT
@@ -469,8 +607,24 @@ def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
             r = _mod(vc, 16)
             own = c.red_rows(0, WAVES, r, t, tile, nct)
             if rg < DOWN_TILES:
-                if ok:
-                    c.put(mixd, (t * HC_LOWRANK + rg * 16 + r) * KS + br, own)
+                i0 = (t * HC_LOWRANK + rg * 16 + r) * KS
+                if const_expr(not g.SUMS):
+                    if ok:
+                        c.put(mixd, i0 + br, own)
+                else:
+                    if br < KS - 1:
+                        if ok:
+                            c.put(mixd, i0 + br, own)
+                    else:
+                        w = c.poll([(mixd, i0, 2, ok), (mixd, i0 + 2, 1, ok)])
+                        d = w[0][0].bitcast(fx.Float32) + w[0][1].bitcast(fx.Float32)
+                        d = (d + w[1][0].bitcast(fx.Float32)) + own
+                        a = d * (1.0 / HC)
+                        y = a * sigmoid(a)
+                        yn = xshfl(y, 1)  # weight row r + 1
+                        if ok & ((r & 1) == 0):
+                            o = (TT_SLOT * S + t) * HC_LOWRANK + rg * 8 + _div(r, 2)
+                            c.put_bf(mixd, o, y, yn, False)
             else:
                 ok = ok & (r < HC)
                 if br < KS - 1:
@@ -628,14 +782,42 @@ def _up_hn(c, g, layer, hc, src, p_norm, cg, wlive):
 
 
 @flyc.jit
+def _up_take_tt(c, g, mixd):
+    """LDS TACT := the tt the down side published (``g.SUMS``): thread q (rounds of 512)
+    takes the bf16 pairs 2 q, 2 q + 1 of [S][160] in one load, all in one poll round."""
+    half = HC_LOWRANK // 2
+    nq = c.S * half // 2
+    qs = [c.tid + i * THREADS for i in range(-(-nq // THREADS))]
+    at = [fx.min(q, nq - 1) for q in qs]
+    ts = [q // (half // 2) for q in at]
+    ps = [(q - t * (half // 2)) * 2 for q, t in zip(at, ts)]
+    got = c.poll(
+        [
+            (mixd, (TT_SLOT * c.S + t) * HC_LOWRANK + p, 2, q < nq)
+            for q, t, p in zip(qs, ts, ps)
+        ]
+    )
+    for j in range_constexpr(len(qs)):
+        if qs[j] < nq:
+            o = g.TACT + ts[j] * g.TACT_STRIDE + ps[j]
+            fx.ptr_store(got[j][0].bitcast(fx.Float32), c.xs + o)
+            fx.ptr_store(got[j][1].bitcast(fx.Float32), c.xs + (o + 1))
+
+
+@flyc.jit
 def _up_stage_tt(c, g, mixd, tl, tlp):
     """LDS TACT [S][320] bf16 := tt = bf16(silu(d / 4)), d the sum of the 4 branch
     partials of a value (``mixd`` pairs 4 v .. 4 v + 3, v = t * 320 + i; summed in
     branch order). Thread v (rounds of 512) holds value v, its partials in two loads; a
     lane pair (l, l ^ 1) holds the bf16 pair (i, i + 1), which its even lane stores.
-    ``TT_CHUNK`` values a lane a poll round. Ends with the barrier."""
+    ``TT_CHUNK`` values a lane a poll round. (``g.SUMS``: the down side did all that,
+    ``_up_take_tt``.) Ends with the barrier."""
     nv = c.S * HC_LOWRANK
-    ni = (nv + THREADS - 1) // THREADS
+    if const_expr(g.SUMS):
+        _up_take_tt(c, g, mixd)
+        if const_expr(TL_DARR in tlp):
+            c.stamp(tl + TL_DARR)
+    ni = 0 if g.SUMS else (nv + THREADS - 1) // THREADS
     for i0 in range_constexpr(0, ni, TT_CHUNK):
         vs = [c.tid + i * THREADS for i in range(i0, min(i0 + TT_CHUNK, ni))]
         got = c.poll(
