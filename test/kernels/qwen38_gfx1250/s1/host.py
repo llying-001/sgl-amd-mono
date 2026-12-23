@@ -128,10 +128,10 @@ class MixHost(StageHost):
         return ssq
 
     # ---- outputs
-    def read_mix(self, site: str):
+    def read_mix(self, site: str, dies: int = 1):
         """The site's mailbox outputs after a launch (``read_site``)."""
         row, hc = (K.FINAL_ROW, "a") if site == "final" else (K.LAYER, site)
-        return read_site(self, row, hc, site != "final")
+        return read_site(self, row, hc, site != "final", dies=dies)
 
     def written_counts(self, site: str):
         """Pairs carrying the launch's tag in the site's three regions."""
@@ -142,11 +142,14 @@ class MixHost(StageHost):
         }
 
 
-def read_site(host, row: int, hc: str, inject: bool = True, tag: int = None) -> dict:
+def read_site(
+    host, row: int, hc: str, inject: bool = True, tag: int = None, dies: int = 1
+) -> dict:
     """The mailbox outputs of mixer site ``hc`` of pointer-table row ``row`` after a
     launch of ``host`` (a ``StageHost``; every tag checked against ``tag``, default
     the host's current one): dict of the fp32 down partials [4, S, 320] (where the down
-    side sums them, ``mix_geom.SUMS``: branches 0..2, and tt [S, 320] bf16), rstd [S, 4],
+    side sums them, ``mix_geom.SUMS`` of the ``S / dies`` rows a die takes: branches
+    0..2, and tt [S, 320] bf16), rstd [S, 4],
     x [S, 2560] bf16 and, with a combine, the inject partials of branches 0..2
     [3, S, 4] and the gate [S, 4]."""
     S = host.S
@@ -161,7 +164,7 @@ def read_site(host, row: int, hc: str, inject: bool = True, tag: int = None) -> 
         return words.view(torch.bfloat16 if name == "mixx" else torch.float32)
 
     # pair 4 (t 320 + i) + b: the partial of branch b of value (t, i)
-    if mix_geom(S).SUMS:
+    if mix_geom(S // dies).SUMS:
         reg = host.region(row, hc + ".mixd")[: KS * S * R.LOWRANK]
         reg = reg.view(S, R.LOWRANK, KS, 2)[:, :, : KS - 1]
         assert bool((reg[..., 1] == tag).all()), "down partials not written"
@@ -215,13 +218,13 @@ def check_mix(got: dict, ref: R.MixRef, inject: bool = True):
     return ok, lines
 
 
-def expected_written(S: int, inject: bool = True):
+def expected_written(S: int, inject: bool = True, dies: int = 1):
     """Pairs a mixer launch must write (and no more) in mixd / mixx / injp."""
     return {
         # the 4 branch partials, or 3 and tt [S][160 pairs]; slot 9: rstd [S][4]
         "mixd": (
             (KS - 1) * S * R.LOWRANK + S * R.LOWRANK // 2
-            if mix_geom(S).SUMS
+            if mix_geom(S // dies).SUMS
             else KS * S * R.LOWRANK
         )
         + 4 * S,

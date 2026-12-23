@@ -81,27 +81,30 @@ def test_task_map(S, inject, tiles):
 @pytest.mark.parametrize("kind", ["gdn", "qsa"])
 @pytest.mark.parametrize("R_", [1, 2, 3, 4, 8])
 def test_launch_placement(kind, R_):
-    """The launch's sites: every site on one die, a CTA one task at most, the MoE site's
-    down tasks on CTAs without an out_proj tile, and the router's tiles on CTAs of that die
-    without a task of the MoE site."""
+    """The launch's sites: every site on one die, or the MoE site at the same slots of both,
+    a CTA one task at most, the MoE site's down tasks on CTAs without an out_proj tile, and
+    the router's tiles on CTAs of one die without a task of the MoE site."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import proj
 
     at = launch_place(kind, 4 * R_, R_)
+    assert at.mix_a.dies == 1 and at.mix_m.dies == (2 if 2 < R_ <= 4 else 1)
     for site in (at.mix_a, at.mix_m):
-        g = MX.mix_geom(4 * R_, True, site.tiles)
+        g = MX.mix_geom(4 * R_ // site.dies, True, site.tiles)
+        assert g.END <= LY.lds_map(4 * R_).PERS
         up0 = site.base + g.D if site.base_up is None else site.base_up
-        down = {LY.task_cta(k, site.base, "die") for k in range(g.D)}
-        up = {LY.task_cta(u, up0, "die") for u in range(g.U)}
-        assert not down & up
-        assert len({LY.die_of(b) for b in down | up}) == 1
+        slots = [d * LY.DIE_CTAS for d in range(site.dies)]
+        down = {LY.task_cta(k, s + site.base, "die") for s in slots for k in range(g.D)}
+        up = {LY.task_cta(u, s + up0, "die") for s in slots for u in range(g.U)}
+        assert not down & up and len(down | up) == site.dies * g.TASKS
+        assert len({LY.die_of(b) for b in down | up}) == site.dies
     out = {proj.out_proj_cta(rg, at.out) for rg in range(LY.OUT_RG)}
     assert not down & out
     router = {LY.task_cta(k, at.router, "die") for k in range(LY.ROUTER_RG)}
     assert not router & (down | up)
-    assert len({LY.die_of(b) for b in router | down}) == 1
+    assert len({LY.die_of(b) for b in router}) == 1
 
 
 def test_down_tiles_boundary():
@@ -165,7 +168,7 @@ def _run_mix(S, kind, site, seeds=(11,), graph=True, sites=None, **kw):
     from s1 import kernels as K
     from s1 import ref as R
 
-    inject = site != "final"
+    inject, dies = site != "final", kw.get("dies", 1)
     w = (sites or {}).get(site) or R.random_site(
         7 if site == "a" else 8 if site == "m" else 9, inject
     )
@@ -175,12 +178,12 @@ def _run_mix(S, kind, site, seeds=(11,), graph=True, sites=None, **kw):
 
     def verify(h, ssq, what):
         assert host.error_words() == [0, 0, 0], what
-        got = host.read_mix(site)
+        got = host.read_mix(site, dies)
         ref = _ref_cpu(h, w, ssq)
         ok, ls = H.check_mix({k: v.cpu() for k, v in got.items()}, ref, inject)
         lines.extend(f"S={S} {kind} {site} {what}: {ln}" for ln in ls)
         assert ok, "\n".join(lines)
-        assert host.written_counts(site) == H.expected_written(S, inject), what
+        assert host.written_counts(site) == H.expected_written(S, inject, dies), what
         if site == "final":
             assert torch.equal(host.x_out, got["x"]), "global x_out differs from mixx"
         return got
@@ -246,14 +249,20 @@ def test_mix_placement(S, base):
 @needs_gpu
 @pytest.mark.parametrize("S", [1, 4, 8, 12, 16, 32])
 @pytest.mark.parametrize("site", ["a", "final"])
-def test_mix_two_tiles(S, site):
+@pytest.mark.parametrize("dies", [1, 2])
+def test_mix_two_tiles(S, site, dies):
     """Two row tiles a down task and the up tasks at a base of their own, as the launch
-    places the MoE site: against the reference, and bit for bit the default placement."""
+    places the MoE site, on one die or half of the rows on each: against the reference,
+    and bit for bit the default placement."""
     from s1 import host as H
     from s1 import kernels as K
     from s1 import ref as R
 
-    place = dict(base=80, base_up=0, tiles=2)
+    if dies == 2 and (S % 2 or S > 16):
+        # (32 rows on one die are two column tiles, compiled apart: a last bit of x differs
+        # from the same rows in launches of 16, with or without the second die)
+        pytest.skip("a launch splits even row counts up to 16")
+    place = dict(base=80, base_up=0, tiles=2, dies=dies)
     lines = _run_mix(S, "mb", site, seeds=(14,), graph=S in WIDTHS, **place)
     print("\n".join(lines))
     host = H.MixHost(S, {site: R.random_site(5, site != "final")}, "mb")
@@ -263,9 +272,14 @@ def test_mix_two_tiles(S, site):
         host.publish_streams(h, tok, site)
         host.run(K.build_mix(S, "mb", site, **kw))
         assert host.error_words() == [0, 0, 0]
-        got.append({k: v.clone() for k, v in host.read_mix(site).items()})
+        out = host.read_mix(site, kw.get("dies", 1))
+        got.append({k: v.clone() for k, v in out.items()})
         host.next_step()
-    for name in got[0]:
+    # (which partials are published goes by the rows a die takes: compare the common ones)
+    n = min(len(g["part"]) for g in got)
+    for g in got:
+        g["part"] = g["part"][:n]
+    for name in got[0].keys() & got[1].keys():
         assert torch.equal(got[0][name], got[1][name]), name
 
 

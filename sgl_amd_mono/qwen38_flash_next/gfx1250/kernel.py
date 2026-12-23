@@ -101,12 +101,15 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     out_proj takes the top slots of the dies, past the core's CTAs where a die has room for
     both. The MoE mixer's down tasks sit on the CTAs of die 0 that out_proj leaves idle, with
     as many row tiles each as that takes: their weights are there when the streams arrive
-    (the default placement if they do not fit). The router's tiles follow the MoE mixer's up
-    tasks: CTAs without a mixer task ask for their router weights while the mixer runs, one
-    with an up task would ask only after it. The attention mixer keeps the default. Its up
-    tasks publish the last of in_proj's input: their CTAs enter it late, with no weights in
-    flight, and take one tile each. The QSA prep's index tasks and q / k / v tasks sit on the
-    top slots of the dies, which take no index-scoring item (``qsa_index.IndexPlace``), below
+    (the default placement if they do not fit). At 9 .. 16 rows die 1 does the same for half
+    of the rows: out_proj leaves as many of its CTAs idle. The attention mixer stays on one
+    die: in_proj's late CTAs, below, are of one die, and with twice as many it would not fit.
+    The router's tiles follow the MoE mixer's up tasks: CTAs without a mixer task ask for
+    their router weights while the mixer runs, one with an up task would ask only after it.
+    The attention mixer keeps the default. Its up tasks publish the last of in_proj's input:
+    their CTAs enter it late, with no weights in flight, and take one tile each. The QSA
+    prep's index tasks and q / k / v tasks sit on the top slots of the dies, which take no
+    index-scoring item (``qsa_index.IndexPlace``), below
     its select tasks."""
     out_die = LY.OUT_RG // LY.DIES  # out_proj tiles a die
     idle = LY.DIE_CTAS - out_die
@@ -115,7 +118,9 @@ def launch_place(kind: str, S: int, R: int, over: tuple = ()) -> LaunchPlace:
     past = (out + out_die) % LY.DIE_CTAS  # the first CTA behind the out_proj tiles
     mix_m, router = MixPlace(0), 0
     if tiles:
-        mix_m, router = MixPlace(past, out, tiles), out + UP_TASKS
+        # (up to 8 rows a second read of the weights was not measured)
+        dies = LY.DIES if 8 < S <= 16 and S % LY.DIES == 0 else 1
+        mix_m, router = MixPlace(past, out, tiles, dies), out + UP_TASKS
     # the attention mixer's up tasks, behind its down tasks: one in_proj tile each
     late = (down_tasks(), UP_TASKS, 1)
     place = LaunchPlace(

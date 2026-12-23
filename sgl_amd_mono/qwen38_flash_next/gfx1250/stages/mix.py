@@ -41,6 +41,12 @@ cold weights sees its inputs late. In a launch the kernel therefore places the d
 tasks, where it can, on CTAs that the stage before leaves idle (``tiles=2``: 44 CTAs
 suffice), and has the others ask for their own lines ahead of time (``mix_ahead``).
 
+Rows are the slow direction (a task's polls, stores and column tiles grow with them), and
+they are independent: with ``dies=2`` both cache dies run the whole task map, each for half
+of the rows. It costs a second read of the weights, and pays where the other die's CTAs are
+idle as well: the MoE site of 9 .. 16 rows. (Every index into a mailbox region is by the
+site's row ``T0 + t``; the LDS and the loops are by the die's row t.)
+
 * **down**: task (row tile rg, branch b) = ``rg * 4 + b``: the 21 row tiles (20
   low-rank tiles of 16 rows + the inject tile of 4) x the 4 branches (K slices of
   2560); with ``tiles=2`` a task holds the row tiles 2 (k // 4) and + 1 of its branch
@@ -185,6 +191,7 @@ class MixPlace(NamedTuple):
     base: int = 0
     base_up: Optional[int] = None
     tiles: int = 1
+    dies: int = 1
 
 
 def down_tasks(inject: bool = True, tiles: int = 1) -> int:
@@ -208,6 +215,7 @@ def mix_geom(S: int, inject: bool = True, tiles: int = 1) -> SimpleNamespace:
     ``tiles``: the row tiles a down task holds (1 or 2)."""
     g = SimpleNamespace()
     g.S, g.NCT = S, LY.nct(S)
+    g.ROWS, g.T0 = S, 0  # the site's rows, and the first of these S (``_site``)
     g.inject = inject
     g.TILES = DOWN_TILES + (1 if inject else 0)
     g.PER = tiles
@@ -406,12 +414,12 @@ def _poll_wave(c, specs):
     return out
 
 
-def _hn_items(c, i0, i1, fold=False):
+def _hn_items(c, g, i0, i1, fold=False):
     """The H quads of rounds [i0, i1) of the down staging: lane -> (ok, row, quad of
     the branch) of round i. A wave stages the K range it multiplies itself (its 5
     steps = quads [40 w, 40 w + 40) of every row): item lane + 32 i of the wave's
     S x 40, so it reads only its own LDS writes and needs no barrier for them."""
-    nw = c.S * Q_WAVE
+    nw = g.S * Q_WAVE
     out = []
     for i in range(i0, i1):
         if fold and i - i0 >= HN_PERIOD:
@@ -433,9 +441,9 @@ def _hn_wn(r_wn, k0, items, fold=False):
     return [ws[i % len(ws)] for i in range(len(items))]
 
 
-def _hn_idx(k0, items):
+def _hn_idx(g, k0, items):
     """Pair index of each item's first bf16 pair in the streams [S][5120 pairs]."""
-    return [t * (HC_DIM // 2) + k0 // 2 + it * 2 for _, t, it in items]
+    return [(g.T0 + t) * (HC_DIM // 2) + k0 // 2 + it * 2 for _, t, it in items]
 
 
 def _h_spec(haddr, ix, ok):
@@ -443,13 +451,13 @@ def _h_spec(haddr, ix, ok):
     return (haddr, ix, 2) if ok is None else (haddr, ix, 2, ok)
 
 
-def _hn_fetch(c, src, k0, items):
+def _hn_fetch(c, g, src, k0, items):
     """The 4 f32 of H of each item (a poll round for a mailbox source)."""
     kind, haddr = src[0], src[1]
     if kind == "embed":
         hvs = h_quads(c, src, [(t, it) for _, t, it in items])
         return [[hv[e] for e in range(4)] for hv in hvs]
-    idx = _hn_idx(k0, items)
+    idx = _hn_idx(g, k0, items)
     if kind == "mb":
         got = c.poll([_h_spec(haddr, ix, it[0]) for ix, it in zip(idx, items)], 24)
         return [_quad_f32(gw) for gw in got]
@@ -500,18 +508,18 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
     the wave's part of H (a lane 4 elements a load; rounds past ``hn_chunk`` in
     further polls, so the registers they hold stay bounded: S > 16); "embed": the
     embedding rows. The tasks of row tile 0 publish rstd."""
-    S = c.S
+    S = g.S
     kind = src[0]
     k0 = br * KSL
     ni = (S * Q_WAVE + WAVE - 1) // WAVE
     fold = hn_folds(S, g.PER)
     n0 = hn_chunk(S, fold)
-    items = _hn_items(c, 0, n0, fold)
+    items = _hn_items(c, g, 0, n0, fold)
     # the norm weights of the thread's elements are requested before the poll
     wns = _hn_wn(r_wn, k0, items, fold)
     if const_expr(kind == "embed"):
         src_rstd(c, src, g.RSTD)  # ends with the barrier
-        hvs = _hn_fetch(c, src, k0, items)
+        hvs = _hn_fetch(c, g, src, k0, items)
     else:
         _, haddr, skind, saddr, npart = src
         # the branch's sum-of-squares partials: a wave a row, a lane two adjacent
@@ -524,7 +532,8 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
                 off = 2 * c.lane + 2 * WAVE * i
                 soks.append((row < S) & (off < npart))
                 sidx.append(
-                    (fx.min(row, S - 1) * HC + br) * npart + fx.min(off, npart - 2)
+                    ((g.T0 + fx.min(row, S - 1)) * HC + br) * npart
+                    + fx.min(off, npart - 2)
                 )
         # ONE poll round: the partials, then the wave's part of H (the spec a lane
         # re-polls while nothing has arrived is the last one: a lane's own H)
@@ -533,7 +542,8 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
             specs += [(saddr, sidx[j], 2, soks[j]) for j in range(len(sidx))]
         if const_expr(kind == "mb"):
             specs += [
-                _h_spec(haddr, ix, it[0]) for ix, it in zip(_hn_idx(k0, items), items)
+                _h_spec(haddr, ix, it[0])
+                for ix, it in zip(_hn_idx(g, k0, items), items)
             ]
         if const_expr(fold and kind == "mb"):
             got = _poll_wave(c, specs)
@@ -556,7 +566,7 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
         if const_expr(kind == "mb"):
             hvs = [_quad_f32(gw) for gw in got]
         else:
-            hvs = _hn_fetch(c, src, k0, items)
+            hvs = _hn_fetch(c, g, src, k0, items)
         for ci in range_constexpr(len(rows)):
             # wave-uniform: only the waves with a row reduce
             if rows[ci] < S:
@@ -574,13 +584,16 @@ def _down_stage_hn(c, g, src, r_wn, mixd, rg, br, tl, tlp):
         if c.tid < S:
             rv = fx.ptr_load(c.xs + _rstd_word(c, g, kind, c.tid, br))
             c.put(
-                mixd, (GATE_SLOT * S + c.tid) * HC_LOWRANK + RSTD_PAIR + br, rv, False
+                mixd,
+                (GATE_SLOT * g.ROWS + g.T0 + c.tid) * HC_LOWRANK + RSTD_PAIR + br,
+                rv,
+                False,
             )
     _hn_store(c, g, kind, br, items, hvs, wns)
     for i0 in range_constexpr(n0, ni, n0):
-        more = _hn_items(c, i0, min(i0 + n0, ni))
+        more = _hn_items(c, g, i0, min(i0 + n0, ni))
         wn2 = _hn_wn(r_wn, k0, more)
-        _hn_store(c, g, kind, br, more, _hn_fetch(c, src, k0, more), wn2)
+        _hn_store(c, g, kind, br, more, _hn_fetch(c, g, src, k0, more), wn2)
 
 
 @flyc.jit
@@ -592,7 +605,7 @@ def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
     sums in branch order and publishes tt instead). The inject tile (4 rows): -> ``injp``
     slot ``br``, and its branch-3 task polls the three other partials, sums in
     branch order and publishes the combine gate."""
-    S, nct = c.S, c.NCT
+    S, nct = g.S, g.NCT
     nv = 16 * S
     ps = fresh(c.tid0)
     for i in range_constexpr((nv + THREADS - 1) // THREADS):
@@ -607,7 +620,7 @@ def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
             r = _mod(vc, 16)
             own = c.red_rows(0, WAVES, r, t, tile, nct)
             if rg < DOWN_TILES:
-                i0 = (t * HC_LOWRANK + rg * 16 + r) * KS
+                i0 = ((g.T0 + t) * HC_LOWRANK + rg * 16 + r) * KS
                 if const_expr(not g.SUMS):
                     if ok:
                         c.put(mixd, i0 + br, own)
@@ -623,24 +636,31 @@ def _down_emit(c, g, mixd, injp, rg, br, tile, wave0):
                         y = a * sigmoid(a)
                         yn = xshfl(y, 1)  # weight row r + 1
                         if ok & ((r & 1) == 0):
-                            o = (TT_SLOT * S + t) * HC_LOWRANK + rg * 8 + _div(r, 2)
+                            o = (
+                                (TT_SLOT * g.ROWS + g.T0 + t) * HC_LOWRANK
+                                + rg * 8
+                                + _div(r, 2)
+                            )
                             c.put_bf(mixd, o, y, yn, False)
             else:
                 ok = ok & (r < HC)
                 if br < KS - 1:
                     if ok:
-                        c.put(injp, (br * S + t) * HC + r, own)
+                        c.put(injp, (br * g.ROWS + g.T0 + t) * HC + r, own)
                 else:
                     rc = ok.select(r, fx.Int32(0))
                     got = c.poll(
-                        [(injp, (s * S + t) * HC + rc, 1, ok) for s in range(KS - 1)]
+                        [
+                            (injp, (s * g.ROWS + g.T0 + t) * HC + rc, 1, ok)
+                            for s in range(KS - 1)
+                        ]
                     )
                     d = got[0][0].bitcast(fx.Float32)
                     for s in range_constexpr(1, KS - 1):
                         d = d + got[s][0].bitcast(fx.Float32)
                     gate = fx.Float32(2.0) * sigmoid((d + own) * (1.0 / HC))
                     if ok:
-                        c.put(injp, (GATE_SLOT * S + t) * HC + r, gate)
+                        c.put(injp, (GATE_SLOT * g.ROWS + g.T0 + t) * HC + r, gate)
 
 
 def _down_units(c, g, layer, p_down, p_inj, rg, step0):
@@ -675,7 +695,7 @@ def _down_units(c, g, layer, p_down, p_inj, rg, step0):
 @flyc.jit
 def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
     """Down task ``k`` of this CTA: row tiles ``PER (k // 4)`` .., branch k % 4."""
-    nct = c.NCT
+    nct = g.NCT
     rg = _div(k, KS) * g.PER
     br = _mod(k, KS)
     step0 = (
@@ -702,7 +722,7 @@ def _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp):
         _down_emit(c, g, mixd, injp, rg, br, 0, 0)
     else:
         # the tiles' values side by side on the waves, where they fit
-        nw = -(-16 * c.S // WAVE)
+        nw = -(-16 * g.S // WAVE)
         for j in range_constexpr(g.PER):
             if rg + j < g.TILES:
                 w0 = j * nw if g.PER * nw <= WAVES else 0
@@ -735,9 +755,9 @@ def _up_units(c, g, layer, p_up, cg, wlive):
 
 def _up_hn(c, g, layer, hc, src, p_norm, cg, wlive):
     """This lane's normed streams hn[ct][lane branch 0 / 1][column] of an up task
-    wave: rows t = tcol(ct), branches 2 h and 2 h + 1, columns 4 cg .. 4 cg + 3 (the
+    wave: rows t = m + 16 ct (clamped), branches 2 h and 2 h + 1, columns 4 cg .. 4 cg + 3 (the
     residual words and rstd in one poll round)."""
-    S, nct = c.S, c.NCT
+    S, nct = g.S, g.NCT
     j0 = cg * UP_COLS
     r_wn = rsrc(c.ptr(layer, p_norm))
     brs = [c.h * 2, c.h * 2 + 1]
@@ -747,13 +767,19 @@ def _up_hn(c, g, layer, hc, src, p_norm, cg, wlive):
     one = fx.Float32(1.0)
     hn = []
     for ct in range_constexpr(nct):
-        t = c.tcol(ct)
+        t = fx.min(c.m + 16 * ct, S - 1)
         okt = wlive & (c.m + 16 * ct < S)
         hspecs = [
-            (haddr, t * (HC_DIM // 2) + (b * HIDDEN + j0) // 2, 2, okt) for b in brs
+            (haddr, (g.T0 + t) * (HC_DIM // 2) + (b * HIDDEN + j0) // 2, 2, okt)
+            for b in brs
         ]
         # the lane's two branches' rstd are adjacent pairs: one load
-        rspec = (mixd, (GATE_SLOT * S + t) * HC_LOWRANK + RSTD_PAIR + brs[0], 2, okt)
+        rspec = (
+            mixd,
+            (GATE_SLOT * g.ROWS + g.T0 + t) * HC_LOWRANK + RSTD_PAIR + brs[0],
+            2,
+            okt,
+        )
         if kind == "mb":
             got = c.poll(hspecs + [rspec])
             hq = [_quad_f32(got[bi]) for bi in range(2)]
@@ -786,14 +812,14 @@ def _up_take_tt(c, g, mixd):
     """LDS TACT := the tt the down side published (``g.SUMS``): thread q (rounds of 512)
     takes the bf16 pairs 2 q, 2 q + 1 of [S][160] in one load, all in one poll round."""
     half = HC_LOWRANK // 2
-    nq = c.S * half // 2
+    nq = g.S * half // 2
     qs = [c.tid + i * THREADS for i in range(-(-nq // THREADS))]
     at = [fx.min(q, nq - 1) for q in qs]
     ts = [q // (half // 2) for q in at]
     ps = [(q - t * (half // 2)) * 2 for q, t in zip(at, ts)]
     got = c.poll(
         [
-            (mixd, (TT_SLOT * c.S + t) * HC_LOWRANK + p, 2, q < nq)
+            (mixd, (TT_SLOT * g.ROWS + g.T0 + t) * HC_LOWRANK + p, 2, q < nq)
             for q, t, p in zip(qs, ts, ps)
         ]
     )
@@ -812,7 +838,8 @@ def _up_stage_tt(c, g, mixd, tl, tlp):
     lane pair (l, l ^ 1) holds the bf16 pair (i, i + 1), which its even lane stores.
     ``TT_CHUNK`` values a lane a poll round. (``g.SUMS``: the down side did all that,
     ``_up_take_tt``.) Ends with the barrier."""
-    nv = c.S * HC_LOWRANK
+    nv = g.S * HC_LOWRANK
+    first = g.T0 * HC_LOWRANK  # the site's value of the die's first row
     if const_expr(g.SUMS):
         _up_take_tt(c, g, mixd)
         if const_expr(TL_DARR in tlp):
@@ -821,7 +848,7 @@ def _up_stage_tt(c, g, mixd, tl, tlp):
     for i0 in range_constexpr(0, ni, TT_CHUNK):
         vs = [c.tid + i * THREADS for i in range(i0, min(i0 + TT_CHUNK, ni))]
         got = c.poll(
-            [(mixd, v * KS + 2 * e, 2, v < nv) for v in vs for e in range(2)],
+            [(mixd, (first + v) * KS + 2 * e, 2, v < nv) for v in vs for e in range(2)],
             2 * TT_CHUNK,
         )
         if const_expr(i0 == 0 and TL_DARR in tlp):
@@ -848,7 +875,7 @@ def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
     sigmoid gate, the product with hn and the branch mean, all in the wave: lane
     (n, h) holds row t = n of branches 2 h (accumulator VGPRs 0..3) and 2 h + 1
     (4..7), lane ^ 16 the other two branches. Lanes h = 0 publish."""
-    S, nct = c.S, c.NCT
+    S, nct = g.S, g.NCT
     j0 = cg * UP_COLS
     acc = _chain(c, [units], nct)[0]
     for ct in range_constexpr(nct):
@@ -861,7 +888,7 @@ def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
             part.append((s2 + xshfl(s2, 16)) * (1.0 / HC))
         if wlive & (t < S) & (c.h == 0):
             for e in range_constexpr(UP_COLS // 2):
-                i = t * (HIDDEN // 2) + j0 // 2 + e
+                i = (g.T0 + t) * (HIDDEN // 2) + j0 // 2 + e
                 c.put_bf(mixx, i, part[2 * e], part[2 * e + 1], False)
                 if const_expr(x_out is not None):
                     bo.buffer_store(
@@ -890,6 +917,27 @@ def _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, u, tl, tlp):
 
 
 # ====================================================================== the stage
+def _site(c, inject, tiles, dies):
+    """``mix_geom`` of the rows this CTA works on: the site's, or with ``dies=2`` its die's
+    half of them, from row T0 on."""
+    if dies == 1:
+        return mix_geom(c.S, inject, tiles)
+    assert dies == LY.DIES and c.S % dies == 0
+    g = mix_geom(c.S // dies, inject, tiles)
+    assert g.END <= c.M.PERS
+    g.ROWS, g.T0 = c.S, c.die * g.S
+    return g
+
+
+def _task(c, base, mode, dies):
+    """This CTA's task index in the part of a site placed at ``base`` (``dies=2``: at die
+    slot ``base`` of either die)."""
+    if dies == 1:
+        return c.placed(base, mode)
+    assert mode == "die"
+    return ((c.dslot & (LY.DIE_CTAS - 1)) + (LY.DIE_CTAS - base)) % LY.DIE_CTAS
+
+
 @flyc.jit
 def stage_mix(
     c,
@@ -907,6 +955,7 @@ def stage_mix(
     tlp=TL_ALL,
     base_up=None,
     tiles=1,
+    dies=1,
 ):
     """The HC mixer site ``hc`` ("a" / "m") of pointer-table row ``layer``:
     x[t] = mean_b sigmoid(W_up silu(W_down hn[t] / 4))_b * hn[t]_b -> mailbox
@@ -919,14 +968,16 @@ def stage_mix(
     ``p_inj=None``: no combine (the final mixer). ``x_out``: a global bf16 [S][2560]
     buffer that also gets x (the final mixer's ``G_FIN_OUT``).
 
-    ``base`` / ``mode`` / ``base_up`` / ``tiles`` (``MixPlace``): the placement. The down
+    ``base`` / ``mode`` / ``base_up`` / ``tiles`` / ``dies`` (``MixPlace``): the placement. The down
     tasks (84; 44 with ``tiles=2``, two row tiles a task) are placed at ``base``, the 40
     up tasks at ``base_up``, default behind them. With "die" they fill consecutive slots
-    of one cache die: keep both ranges on one die, and apart. ``tl`` / ``tlp``: first
+    of one cache die: keep both ranges on one die, and apart. ``dies=2``: both dies run
+    the site, at the same slots, each for half of the rows. ``tl`` / ``tlp``: first
     timeline point and the enabled points of the site's stamps (a stamping build)."""
-    g = mix_geom(c.S, p_inj is not None, tiles)
-    k = c.placed(base, mode)
-    u = c.placed(base + g.D if base_up is None else base_up, mode)
+    assert dies == 1 or src[0] != "embed"  # (its rstd table is by the launch's rows)
+    g = _site(c, p_inj is not None, tiles, dies)
+    k = _task(c, base, mode, dies)
+    u = _task(c, base + g.D if base_up is None else base_up, mode, dies)
     if k < g.D:
         _mix_down(c, g, layer, hc, src, p_norm, p_down, p_inj, k, tl, tlp)
     if u < g.U:
@@ -977,22 +1028,32 @@ def _ask_up(c, up, u):
 
 @flyc.jit
 def mix_ahead(
-    c, layer, part, p_down, p_up, p_inj=None, base=0, mode="die", base_up=None, tiles=1
+    c,
+    layer,
+    part,
+    p_down,
+    p_up,
+    p_inj=None,
+    base=0,
+    mode="die",
+    base_up=None,
+    tiles=1,
+    dies=1,
 ):
     """The CTAs of a later ``stage_mix`` with the same arguments prefetch the weight
     lines that their own ``part`` ("down" / "up") tasks will load. The same CTAs, not idle
     ones: those would fill the L2, but not the TLB of the CTA that loads. Call it a stage
     or two ahead."""
     assert part in ("down", "up"), part
-    g = mix_geom(c.S, p_inj is not None, tiles)
+    g = _site(c, p_inj is not None, tiles, dies)
     if const_expr(part == "down"):
-        k = c.placed(base, mode)
+        k = _task(c, base, mode, dies)
         down = c.ptr(layer, p_down)
         inj = c.ptr(layer, p_inj) if g.inject else None
         if k < g.D:
             _ask_down(c, g, down, inj, k)
     else:
-        u = c.placed(base + g.D if base_up is None else base_up, mode)
+        u = _task(c, base + g.D if base_up is None else base_up, mode, dies)
         up = c.ptr(layer, p_up)
         if u < g.U:
             _ask_up(c, up, u)
