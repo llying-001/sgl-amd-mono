@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The launches as serving builds them: each workgroup reads the step from its own word and
 moves it on (``MonoBuild.steps``), an MTP launch takes the addresses of its hidden states and
-token ids as arguments (``mtp_args``). Against the same launch with the host's step and the
-table's addresses, bit for bit: eager, replayed on changing inputs with nothing between two
+token ids as arguments (``mtp_args``), and the hand-offs are FP8 codes
+(``runner.code_options``). Against the same launch with the host's step, the table's
+addresses and bf16 hand-offs, bit for bit: eager, replayed on changing inputs with nothing between two
 replays, and with inputs that a graph makes itself; then the launches of a whole step on one
 scratch and one set of step words, and the draft's two step kinds in turn.
 
@@ -36,9 +37,13 @@ DRAFT_IDS = [i for c, i in zip(KV_CASES, KV_IDS) if c[0] != "verify"]
 
 
 def _own(step, layer, **changes):
-    """A bench of ``step`` whose launch is built and called as the runner does."""
+    """A bench of ``step`` whose launch is built and called as the runner does, with the
+    options the runner takes from the environment (FP8 codes: on)."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.runner import code_options
+
     draft = step.kind != "verify"
     served = {"steps": "own_end", "mtp_args": draft, "deadline_s": DEADLINE_S}
+    served |= code_options()
     bench = StageBench(step, layer, **{**served, **changes})
     if draft:
         _read_at(bench, bench.batch.hidden_states, bench.batch.input_ids)

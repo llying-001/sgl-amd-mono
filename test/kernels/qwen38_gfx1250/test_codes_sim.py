@@ -337,6 +337,57 @@ def test_what_a_staging_wave_waits_for_first(R, name):
             assert scales == (list(range(S)) if sw == 0 else [])
 
 
+@pytest.mark.parametrize("five", [False, True])
+def test_in_projs_early_reads_wait_for_the_whole_ctas_codes(five):
+    """``ahead`` (the loads for the GDN core, ``layout.state_early``) runs once a staging wave,
+    behind the barrier that all 16 waves reach with their polls back: while one wave of the
+    CTA still waits for a code, no wave has issued any."""
+    key = MonoBuild(plan="gdn", nreq=4, ntok=4, mixx_codes=True)
+    M, x, nsw = LY.lds_map(16), _rows(16, 2560, seed=5), 6 if five else 8
+    codes, scale = fp8_codes_ref(x)
+    words = torch.cat([codes.reshape(-1), scale.view(torch.int32)]).numpy()
+    regions, lds, cta = _regions(key, "a.mixx"), _lds(M), LS.Cta()
+    r = regions["a.mixx"]
+    r.val[: len(words)], r.tag[: len(words)] = words, 77
+    late = LY.mixx_code(15, 639)  # the last code: one wave's
+    r.tag[late] = 13
+    P = LS.load(PJ, ["_code_rounds", "_stage_codes"], _poll_wave=LS.poll_wave, **LS.kernel_math())  # fmt: skip
+    ran = {}
+
+    def staging(c, sw):
+        def ahead(c_, i, n):
+            assert c_.barriers == 1 and (LS.vec(n).a == nsw * 32).all()
+            ran.setdefault(sw, []).append(i.a.tolist())
+            return ["loads"]
+
+        def run():
+            c.barriers = 0
+            args = (LY.MIXX_CODES, LY.mixx_code, lambda t: LY.mixx_scale(16, t))
+            act = (M.ACT, LY.act_stride8(2560))
+            early = P._stage_codes(c, c.mb(0, "a.mixx"), *args, sw, None, act, LS.V(five), ahead)  # fmt: skip
+            assert early == ["loads"]
+
+        return run
+
+    def tile(c):  # a wave with weights: the staging waves' barrier, nothing else
+        def run():
+            c.barriers = 0
+            c.barrier()
+
+        return run
+
+    ctx = [LS.Ctx(key, M, regions, lds, 3, w, cta=cta) for w in range(16)]
+    waves = [staging(ctx[16 - nsw + sw], sw) for sw in range(nsw)]
+    waves += [tile(c) for c in ctx[: 16 - nsw]]
+    with pytest.raises(AssertionError, match="deadlock"):
+        LS.run_waves(waves, [*regions.values(), cta])
+    assert ran == {}
+    r.tag[late] = 77
+    LS.run_waves(waves, [*regions.values(), cta])
+    # every thread of the staging waves once
+    assert ran == {sw: [[sw * 32 + k for k in range(32)]] for sw in range(nsw)}
+
+
 def test_the_model_sees_a_deadlock_and_a_second_writer():
     key = MonoBuild(plan="gdn", nreq=2, ntok=4, og_codes=True)
     M, og = LY.lds_map(8), _rows(8, 6144, seed=2)
