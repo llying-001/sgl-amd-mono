@@ -185,6 +185,16 @@ def fp8_quant_rows(x: torch.Tensor):
     return per_token_group_quant_fp8(x, x.shape[-1])
 
 
+def fp8_codes_ref(x: torch.Tensor):
+    """``fp8_quant_rows`` in torch, in the layout of the launches' code hand-offs
+    (``layout.og_codes``): bf16 [S, K] -> (int32 [S, K / 4]: four E4M3 codes a word, the
+    first in the low byte; the rows' fp32 scales [S])."""
+    v = x.float()
+    scale = v.abs().amax(-1).clamp_min(1e-10) / 448.0
+    codes = (v * (1.0 / scale)[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return codes.contiguous().view(torch.int32), scale
+
+
 def fp8_gemm(xq, x_scale, wq_t: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
     """aiter's W8A8 GEMM of quantized rows on an SGLang FP8 linear (the bit-exact
     reference of the FP8 WMMA GEMMs): ``wq_t`` is the param as SGLang holds it,
