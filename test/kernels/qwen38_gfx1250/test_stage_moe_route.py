@@ -40,20 +40,26 @@ def test_rank_loop_meets_every_lane_of_the_half():
         assert sorted(seen + [lane]) == list(range(16))
 
 
-@pytest.mark.parametrize("S", (1, 2, 3, 4, 8, 16))
+@pytest.mark.parametrize("S", (1, 2, 3, 4, 8, 12, 16))
 def test_mid_and_the_lists_fit_their_region_on_lines_of_their_own(S):
-    """``mid``'s records are whole 128 B lines, and the lists, the gate logits and the go pair behind them stay
-    inside the region, the go pair on a line that holds nothing else."""
+    """``mid``'s records are whole 128 B lines, and the lists, the gate logits, the go pair and x's MXFP8 rows
+    behind them stay inside the region, the go pair on a line that holds nothing else."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import moe_route as mr
 
     assert mr.MID_DW % 16 == 0 and mr.MID_CODE + mr.MID_SCALE <= mr.MID_DW
     first = S * mr.MID_PAIR * mr.MID_DW
     gates = first + S * mr.LIST_ROW
-    go = first + (S * mr.LIST_ROW + S + 31) // 16 * 16
-    assert first % 16 == gates % 16 == go % 16 == 0
-    assert go // 16 > (gates + S - 1) // 16
-    assert go < dict(LY.region_pairs(S, 1))["mid"]
+    go = first + mr.go_index(S)
+    codes, scales, end = (first + i for i in mr.x8_index(S))
+    assert first % 16 == gates % 16 == go % 16 == codes % 16 == scales % 4 == 0
+    assert go // 16 > (gates + S - 1) // 16 and codes // 16 > go // 16
+    size = dict(LY.region_pairs(S, 1))["mid"]
+    assert go < size
+    if mr.shares_x8(S):
+        assert end <= size
+        # a router CTA publishes one item a wave
+        assert S * mr.X_CHUNKS <= 16 * mr.ROUTER_RG
 
 
 def test_route_tables_host_layout():
