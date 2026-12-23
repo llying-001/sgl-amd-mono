@@ -616,9 +616,9 @@ def router_tile(c, layer, loads):
 
 @flyc.jit
 def stage_router(c, layer, base=0):
-    """Router tiles on die-ordered slots ``base .. base + 32``: on one die, the die of the mixer that produces x,
-    so x does not cross the dies and no line of the lists is written from both, and on CTAs that are not among
-    the last to leave the mixer. The tile's weights are issued before x is polled. A CTA without a tile only clears gate/up's
+    """Router tiles on die-ordered slots ``base .. base + 32``: on one die, so no line of the lists is written
+    from both, the die of the mixer that produces x (half of x comes from the other die where the mixer runs
+    on both: ``MixPlace.dies``), and on CTAs that are not among the last to leave the mixer. The tile's weights are issued before x is polled. A CTA without a tile only clears gate/up's
     words."""
     loads = router_loads(c, layer, base)
     clear_words(c)
