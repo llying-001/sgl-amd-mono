@@ -111,6 +111,13 @@ KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 EPOCH_WORDS = 64
 
 
+def code_options() -> dict:
+    """The build options for hand-offs as FP8 codes (``MonoBuild``), on unless the environment
+    turns one off: ``SGLANG_AMD_MONO_OG_CODES=0`` (an A/B switch for the measurements on the
+    card; it goes away before the PR merges)."""
+    return {"og_codes": os.environ.get("SGLANG_AMD_MONO_OG_CODES", "1") != "0"}
+
+
 def no_capture(what: str) -> None:
     """Raise inside a CUDA graph capture: builds, binds and allocations run eagerly."""
     if torch.cuda.is_current_stream_capturing():
@@ -156,6 +163,7 @@ class _Base:
                 "MXFP4 checkpoint only"
             )
         self.block_fp8 = False
+        self.codes = code_options()
         self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=device)
         self._kernels: dict = {}  # MonoBuild -> launcher
         self._tables: dict = {}  # step tensors -> (tables, keys)
@@ -232,6 +240,7 @@ class _Base:
             eos_token_id=self.eos_token_id,
             fault_site=self.fault_site,
             fault_after=self.fault_after,
+            **self.codes,
             **kw,
         )
 

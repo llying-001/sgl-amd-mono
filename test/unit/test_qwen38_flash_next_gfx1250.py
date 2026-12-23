@@ -614,7 +614,7 @@ def _gdn_cache(ssm_dtype=torch.bfloat16, snapshots=True, rows=2):
 
 def _verify_runner(kinds):
     r = runner.VerifyRunner.__new__(runner.VerifyRunner)
-    r.kinds, r.L = kinds, 4
+    r.kinds, r.L, r.codes = kinds, 4, runner.code_options()
     return r
 
 
@@ -703,6 +703,20 @@ def test_the_verify_keys_carry_the_gfx1250_pool_contract():
     assert all(k.nreq == 2 and k.ntok == 4 for k in keys)
     pairs = dict(key_tuple(keys[1], "digest"))
     assert pairs["ring"] == 8 and pairs["ssm_bf16"] is True
+
+
+def test_the_hand_offs_as_codes_are_on_unless_the_environment_turns_them_off(
+    monkeypatch,
+):
+    monkeypatch.delenv("SGLANG_AMD_MONO_OG_CODES", raising=False)
+    assert runner.code_options() == {"og_codes": True}
+    monkeypatch.setenv("SGLANG_AMD_MONO_OG_CODES", "0")
+    assert runner.code_options() == {"og_codes": False}
+    # 5 .. 16 rows only: a launch of 4 rows keeps bf16
+    for r, coded in ((1, False), (2, True), (3, True), (4, True)):
+        key = MonoBuild(plan="gdn", nreq=r, ntok=4, og_codes=True)
+        assert LY.og_codes(key) is coded
+        assert not LY.og_codes(MonoBuild(plan="gdn", nreq=r, ntok=4))
 
 
 def test_the_tables_are_layer_rows_then_globals_then_the_final_mixer():
