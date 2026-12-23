@@ -228,7 +228,7 @@ class StageHost:
         self.scratch = torch.zeros(
             self.scratch_bytes // 4, dtype=torch.int32, device=self.dev
         )
-        self.epoch = torch.zeros(64, dtype=torch.int32, device=self.dev)
+        self.epoch = torch.zeros(LY.EPOCH_WORDS, dtype=torch.int32, device=self.dev)
         self.set_deadline(deadline_s)
         self.ptab = torch.zeros(
             (self.n_layers + 2) * LY.N_PTR, dtype=torch.int64, device=self.dev

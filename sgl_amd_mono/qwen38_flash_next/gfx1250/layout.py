@@ -469,9 +469,15 @@ LAUNCH_SLOTS = 64  # tag = step * LAUNCH_SLOTS + launch_id + 1
 TL_POINTS = 48  # int64 stamps a CTA row of the G_TIMELINE buffer
 
 
+# the epoch buffer (int32 words): the guard block, and from EPOCH_OWN on a pair a
+# workgroup, its own copy of the step (``MonoBuild.steps``)
+EPOCH_OWN = 64
+EPOCH_WORDS = EPOCH_OWN + 2 * 256
+
+
 def launch_tag(step: int, launch_id: int) -> int:
-    """The mailbox tag of launch ``launch_id`` in step ``step`` (word 0 of the epoch
-    buffer): a pair is current when its tag word equals this."""
+    """The mailbox tag of launch ``launch_id`` in step ``step``: a pair is current when
+    its tag word equals this."""
     assert 0 <= launch_id < LAUNCH_SLOTS
     return step * LAUNCH_SLOTS + launch_id + 1
 
