@@ -5,7 +5,8 @@
                  activations ``m.mixx`` [S][2560] (bf16 pairs) into LDS, the BF16 router GEMM
                  (``v_wmma_f32_16x16x32_bf16`` on the row-major weight in place), and per row the tile's ten
                  largest logits, sorted, as keys (``sort_key``). They also publish the f32 logits (region
-                 ``logit``; no stage reads them) and stage x as MXFP8 rows for their own experts.
+                 ``logit``; no stage reads them) and stage x as MXFP8 rows for their own experts, or publish
+                 those rows for every CTA (``shares_x8``).
 ``route_ids``    every CTA: the ten largest of a row are the ten largest of the 32 sorted tile lists; the union
                  of the rows' experts as a bitmap in LDS. The waves that rank no row stage x as MXFP8 rows
                  (the experts' B operand: E4M3 codes, one E8M0 scale a 32-value block, aiter's ``RoundUp``
@@ -287,7 +288,11 @@ def lists_at(c, layer):
 def go_pair(c, layer):
     """(mailbox, pair) of "x has arrived": the router's first CTA publishes it, every CTA without a router
     tile waits for it with one lane before it polls anything."""
-    return lists_at(c, layer), (c.S * LIST_ROW + c.S + 31) // 16 * 16
+    return lists_at(c, layer), go_index(c.S)
+
+
+def go_index(S):
+    return (S * LIST_ROW + S + 31) // 16 * 16
 
 
 def sort_key(v, e):
@@ -376,31 +381,118 @@ def x_store_bf16(c, items, got):
             fx.ptr_store(fx.Vector.from_elements(got[i], fx.Int32), c.xi + at)
 
 
+def quant_mx8(words):
+    """(E8M0 code, E4M3 code dword) of this lane's four values (two bf16 pair words); a block is 8 lanes."""
+    w0, w1 = words
+    zero = fx.Int32(0)
+    mx = fx.max(
+        fx.max(w0 & 0x7FFF, (w0 >> 16) & 0x7FFF),
+        fx.max(w1 & 0x7FFF, (w1 >> 16) & 0x7FFF),
+    )
+    mx = butterfly(mx, (4, 2, 1), fx.max)
+    e8 = e8m0_round_up((mx << 16).bitcast(fx.Float32))
+    quad = fx.Vector.from_elements([w0, w1, zero, zero], fx.Int32)
+    scale = (e8 << 23).bitcast(fx.Float32)
+    return e8, cvt_pk8_fp8_bf16(quad.bitcast(fx.BFloat16), scale)[0]
+
+
 @flyc.jit
 def x_store_mx8(c, items, got):
     """The items' E4M3 codes (XQ) and block scales (XS): a 32-value block is 8 lanes."""
     L = moe_lds(c)
     lane, xi = c.lane, c.xi
     xs8 = _lds_bytes(xi)
-    zero = fx.Int32(0)
     for i in range_constexpr(len(items)):
         ok, t, kc = items[i]
-        w0, w1 = got[i]
-        mx = fx.max(
-            fx.max(w0 & 0x7FFF, (w0 >> 16) & 0x7FFF),
-            fx.max(w1 & 0x7FFF, (w1 >> 16) & 0x7FFF),
-        )
-        mx = butterfly(mx, (4, 2, 1), fx.max)
-        e8 = e8m0_round_up((mx << 16).bitcast(fx.Float32))
-        quad = fx.Vector.from_elements([w0, w1, zero, zero], fx.Int32)
-        scale = (e8 << 23).bitcast(fx.Float32)
-        code = cvt_pk8_fp8_bf16(quad.bitcast(fx.BFloat16), scale)[0]
+        e8, code = quant_mx8(got[i])
         live = lane >= 0 if ok is None else ok
         if live:
             fx.ptr_store(code, xi + (L.XQ + t * XQ_STRIDE + kc * WAVE + lane))
             if lane % 8 == 0:
                 at8 = (L.XS + kc * XS_STRIDE + t) * 4 + lane // 8
                 fx.ptr_store(fx.Uint8(e8), xs8 + at8)
+
+
+# ---------------------------------------------------------------- x as MXFP8 rows (router CTAs -> every CTA)
+# Behind the go pair: [S][640] E4M3 code dwords, then [S][20] scale dwords (the four E8M0 codes of a 128-K chunk).
+X8_ROW = HIDDEN // 4
+
+
+def shares_x8(S):
+    """Whether the router's CTAs publish x as MXFP8 rows and every CTA reads those: half the bytes of the bf16
+    rows. With many rows a CTA's loads return in order behind x, the lists it polls among them, so x's size
+    decides when the experts are known. (Up to 4 rows the other waves rank meanwhile: ``rank_waves``.)"""
+    return WAVES // 4 < S <= WAVES
+
+
+def x8_index(S):
+    """(first code pair, first scale pair, end), counted from ``lists_at``."""
+    codes = cdiv(go_index(S) + 16, WAVE) * WAVE
+    scales = codes + S * X8_ROW
+    return codes, scales, scales + S * X_CHUNKS
+
+
+@flyc.jit
+def put_x8(c, layer, tile, items, got):
+    """Router tile i publishes the i-th of each wave's items (``x_items``: every router CTA holds all of x)."""
+    lane, put = c.lane, c.put
+    mb = lists_at(c, layer)
+    codes, scales, _ = x8_index(c.S)
+    for i in range_constexpr(len(items)):
+        if tile == i:
+            ok, t, kc = items[i]
+            e8, code = quant_mx8(got[i])
+            e8 = butterfly(e8 << (lane // 8 * 8), (16, 8), lambda a, b: a | b)
+            live = lane >= 0 if ok is None else ok
+            for half in range_constexpr(2):  # a store instruction stays under 256 B
+                if live & (lane // 16 == half):
+                    put(mb, codes + t * X8_ROW + kc * WAVE + lane, code, False)
+            if live & (lane == 0):
+                put(mb, scales + t * X_CHUNKS + kc, e8, False)
+
+
+def x8_items(c):
+    """[(ok, row, pair of 128-K chunks)] of this wave: ``x_items`` for loads of two code pairs a lane."""
+    n, npair = c.S * X_CHUNKS // 2, X_CHUNKS // 2
+    out = []
+    for i in reversed(range(cdiv(n, WAVES))):
+        it = c.wave + WAVES * i
+        ok = None if (i + 1) * WAVES <= n else it < n
+        it = it if ok is None else fx.min(it, fx.Int32(n - 1))
+        t = fx.Int32(fx.Uint32(it) // npair)
+        out.append((ok, t, it - t * npair))
+    return out
+
+
+@flyc.jit
+def stage_x8(c, layer):
+    """The published MXFP8 rows -> XQ, XS."""
+    L = moe_lds(c)
+    tid, lane, xi = c.tid, c.lane, c.xi
+    mb = lists_at(c, layer)
+    codes, scales, _ = x8_index(c.S)
+    items = x8_items(c)
+    ns = c.S * X_CHUNKS
+    old, c.poll_mode = c.poll_mode, "probe"
+    got = c.poll(
+        [(mb, scales + tid, 1, tid < ns)]
+        + [
+            (mb, codes + t * X8_ROW + k2 * 2 * WAVE + lane * 2, 2)
+            + (() if ok is None else (ok,))
+            for ok, t, k2 in items
+        ]
+    )
+    c.poll_mode = old
+    if tid < ns:
+        t = tid // X_CHUNKS
+        at = L.XS + (tid - t * X_CHUNKS) * XS_STRIDE + t
+        fx.ptr_store(got[0][0], xi + at)
+    for i in range_constexpr(len(items)):
+        ok, t, k2 = items[i]
+        live = lane >= 0 if ok is None else ok
+        if live:
+            at = L.XQ + t * XQ_STRIDE + k2 * 2 * WAVE + lane * 2
+            fx.ptr_store(fx.Vector.from_elements(got[1 + i], fx.Int32), xi + at)
 
 
 # ---------------------------------------------------------------- router GEMM
@@ -464,6 +556,8 @@ def router_tile(c, layer, loads):
     items = x_items(c, 0)
     got = x_poll(c, layer, items, "full")
     s4_stamp(c, 7)
+    if const_expr(shares_x8(S)):
+        put_x8(c, layer, tile, items, got)
     go = go_pair(c, layer)
     if (tile == 0) & (tid == 0):
         put(*go, fx.Int32(1), False)
@@ -514,7 +608,8 @@ def router_tile(c, layer, loads):
                 if ok & (lane // 16 == half):
                     put(logit, t * ROUTER_ROWS + tile * 16 + r, tot, False)
     s4_stamp(c, 2)
-    x_store_mx8(c, items, got)
+    if const_expr(not shares_x8(S)):
+        x_store_mx8(c, items, got)
 
 
 @flyc.jit
@@ -642,8 +737,11 @@ def route_ids(c, layer, x=True):
                 _x_mx8(c, layer, nr)
         keys.append(k)
     else:
-        if need & x:
-            _x_mx8(c, layer, 0)
+        if const_expr(router is not None and shares_x8(S)):
+            stage_x8(c, layer)
+        else:
+            if need & x:
+                _x_mx8(c, layer, 0)
         for i in range_constexpr(cdiv(S, WAVES)):
             k = fx.Vector.filled(16, 0, fx.Int32)
             if wave + WAVES * i < S:
