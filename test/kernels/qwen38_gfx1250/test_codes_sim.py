@@ -16,6 +16,7 @@ import torch
 from qwen38_gfx1250 import lane_sim as LS
 from qwen38_gfx1250.reference import fp8_codes_ref
 
+from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx1250.config import MonoBuild
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import gdn_core as GC
@@ -24,6 +25,10 @@ from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import proj as PJ
 from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import qsa_attn as QA
 
 N = LS.N
+# a CPU process targets gfx950 (wave64) unless told otherwise
+pytestmark = pytest.mark.skipif(
+    WAVE != N, reason="the stages' wave32 code: FLYDSL_GPU_ARCH=gfx1250"
+)
 POISON = 0x7FC0DEAD  # LDS nobody wrote
 
 

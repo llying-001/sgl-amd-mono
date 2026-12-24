@@ -181,7 +181,6 @@ LINE = 128  # bytes of an L2 line
 # which is the case for a weight's first access.
 AHEAD_POLICY = 1 | (2 << 3)
 assert KSL % (32 * WAVES) == 0 and KS < GATE_SLOT
-assert UP_TASKS == LY.MIX_UPS and UP_TASKS % 2 == 0
 
 # timeline points of a stamping build (thread 0 of a CTA), counted from the site's
 # ``tl`` (default TL_MIX). A down task: the residual stream has arrived (its poll
@@ -890,6 +889,7 @@ def _up_codes(c, g, mixx, u, cg, wlive, x):
 
     The code is that of ``per_token_group_quant_fp8`` on the bf16 values; no clamp, as every
     |x| is at most the row's max."""
+    assert UP_TASKS == LY.MIX_UPS and UP_TASKS % 2 == 0
     S, n = g.S, c.m
     words = [
         bf16_pair(x[0], x[1]).bitcast(fx.Int32),

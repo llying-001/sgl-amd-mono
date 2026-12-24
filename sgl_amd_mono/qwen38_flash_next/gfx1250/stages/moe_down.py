@@ -191,6 +191,8 @@ def rank_bound(n, r, least=min):
 
 RANK_SHIFT = DIE_CTAS.bit_length() - 1
 assert 1 << RANK_SHIFT == DIE_CTAS
+WAVE_SHIFT = WAVES.bit_length() - 1
+assert 1 << WAVE_SHIFT == WAVES
 
 
 @functools.cache
@@ -489,12 +491,9 @@ def _rank_plan(c, layer, ntask):
     c_lo = rank_bound(ntask, r, fx.min)
     c_hi = rank_bound(ntask, r + 1, fx.min)
     m, up = c_hi - c_lo, WAVES - 1
-    k_lo = c_lo + ((c.wave * m + up) >> 4)
-    k_hi = c_lo + (((c.wave + 1) * m + up) >> 4)
+    k_lo = c_lo + ((c.wave * m + up) >> WAVE_SHIFT)
+    k_hi = c_lo + (((c.wave + 1) * m + up) >> WAVE_SHIFT)
     return k_lo, k_hi, c_lo, c_hi
-
-
-assert WAVES == 1 << 4
 
 
 def down_plan(c, layer, out_global=False):

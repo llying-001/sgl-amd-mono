@@ -60,8 +60,9 @@ RANK_RAMP = 4
 
 def down_ranked(T: int) -> bool:
     """Whether a launch of T rows shares its down tasks out by the order in which the CTAs come
-    out of gate/up, not evenly."""
-    return WAVES // 4 < T <= WAVES
+    out of gate/up, not evenly. (The rows of 2 to 4 requests on gfx1250, whatever this process
+    targets: host code and tests lay the scratch out on a CPU, too.)"""
+    return 4 < T <= 16
 
 
 # ---------------------------------------------------------------- dies and placement

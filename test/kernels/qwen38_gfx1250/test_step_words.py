@@ -15,6 +15,7 @@ has to tear the queue down. Alone, last, on a card nobody else needs.
 
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -332,19 +333,35 @@ def test_draft_steps_of_every_size_share_the_step_words():
 def test_a_step_word_that_is_behind_stops_the_launch():
     """RISK: ends in a GPU page fault (``guard.stop_launch``), see the top of this file."""
     out = subprocess.run(
-        ["timeout", "-k", "10", "240", sys.executable, "-m", "qwen38_gfx1250.test_step_words"],
+        ["timeout", "-k", "10", "240", sys.executable, "-m", __spec__.name],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+            "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",  # no core file of the VRAM
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-    )  # fmt: skip
+    )
     print(out.stdout)
-    assert "READY" in out.stdout, "the child did not get to the launch"
-    assert "RETURNED" not in out.stdout, (
-        "the launch took pairs of another step for its own"
-    )
-    assert out.returncode not in (0, 124, 137), (
-        f"exit {out.returncode}: the process hung or left as if well"
-    )
+    _check_stopped(out.returncode, out.stdout)
+
+
+def _check_stopped(code, out):
+    """The verdict on ``_behind``'s exit code and output: the guard's deadline stopped the
+    launch, which shows as its error word or as its store to the null page. Any other end of
+    the child, and a fault elsewhere, is a failure."""
+    assert "READY" in out, "the child did not get to the launch"
+    assert "RETURNED" not in out, "the launch took pairs of another step for its own"
+    assert code not in (0, 124, 137), f"exit {code}: it hung or left as if well"
+    faults = re.findall(r"fault by GPU .* on address \(?(0x[0-9a-fA-F]+|nil)", out)
+    assert {int(a, 16) for a in faults if a != "nil"} <= {0}, faults
+    stopped = re.search(r"^STOPPED \[(\d+), (\d+), (\d+)\]", out, re.M)
+    if stopped:  # where HIP survives the fault: the words (deadline, peer, fault)
+        deadline, *others = map(int, stopped.groups())
+        assert deadline > 0 and others == [0, 0], stopped[0]
+    else:
+        assert faults, f"exit {code} without a sign of the guard"
 
 
 def _behind():
