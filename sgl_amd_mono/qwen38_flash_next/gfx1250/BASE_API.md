@@ -179,7 +179,7 @@ low half; "f32"; "i32").
 | mode | task k runs on | use |
 |---|---|---|
 | `"bid"` | CTA `(base + k) % 256` (gfx950's) | stages that use all 256 CTAs |
-| `"die"` | die slot `(base + k) % 256`: fills die 0, then die 1 | a consumer stage at the slots of its producers; small stages that should stay on one die |
+| `"die"` | die slot `(base + k) % 256`: fills die 0, then die 1 | a consumer stage at the slots of its producers; small stages that should stay on one die (the mixer can run its task map at the same slots of both dies, half of the rows on each: `MixPlace.dies`) |
 | `"spread"` | die `k % 2`, die slot `(base + k // 2) % 128` | weight-streaming stages with fewer than 256 tasks (both dies) |
 
 `LY.MIXA_BASE`, `LY.op_base`, `LY.mixm_base`, `LY.router_base`, `LY.PREP_BASE`, `LY.SCORES_BASE`,

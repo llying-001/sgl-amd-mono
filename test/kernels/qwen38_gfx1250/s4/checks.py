@@ -22,6 +22,8 @@ from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.moe_route import (
     MoeLds,
     RouteLayout,
     route_tables_host,
+    shares_x8,
+    x8_index,
 )
 
 from . import kernels, ref, shim
@@ -74,6 +76,12 @@ def check_router(S, seed=0):
     write_x(h, r["x"])
     shim.run(kernels.build("router", S), h)
     vals, cur = h.read("logit", S * ROUTER_ROWS)
+    # the MXFP8 rows every CTA reads: all of them, with this launch's tag
+    x8_published = True
+    if shares_x8(S):
+        first = S * MID_PAIR * MID_DW
+        codes, _, end = x8_index(S)
+        x8_published = bool(h.read("mid", first + end)[1][first + codes :].all())
     got = vals.view(torch.float32).view(S, ROUTER_ROWS)
     cur = cur.view(S, ROUTER_ROWS)
     ref64 = torch.cat([r["logits64"], r["sg64"].view(S, 1)], 1)
@@ -102,7 +110,7 @@ def check_router(S, seed=0):
         )
     res = {
         "check": "router", "S": S,
-        "published": bool(cur[:, :513].all()),
+        "published": bool(cur[:, :513].all()) and x8_published,
         "max_abs": err.max().item(), "max_rel": (err.max() / scale).item(),
         "bf16_equal_torch_frac": bf_eq,
         "x_codes_scales_bit_identical_aiter": stage_ok,

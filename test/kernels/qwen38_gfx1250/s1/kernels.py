@@ -44,6 +44,9 @@ from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mix import (
     TL_ALL,
     TL_X,
     _brow,
+    _mix_down,
+    _site,
+    _task,
     combine_rows,
     mix_geom,
     stage_mix,
@@ -118,6 +121,23 @@ def build_mix(
         prologue=kind == "embed",
         stamps=stamps,
     )
+
+
+def build_down(S: int):
+    """The down tasks of site "a" alone, on the mailbox streams, one row tile a task: the only
+    waits are the streams', and the branch-3 tasks' for the other branches' partials."""
+
+    @flyc.jit
+    def body(c):
+        g = _site(c, True, 1, 1)
+        k = _task(c, 0, g.D, "die", 1)
+        if k < g.D:
+            _mix_down(
+                c, g, LAYER, "a", src_of(c, "mb"),
+                LY.P_HCA_NORM, LY.P_HCA_DOWN, LY.P_HCA_INJ, k, TL_X, (),
+            )  # fmt: skip
+
+    return build_stage_kernel(key(S), body, name="mix_down_a_mb")
 
 
 @flyc.jit
