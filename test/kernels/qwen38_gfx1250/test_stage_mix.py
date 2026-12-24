@@ -22,10 +22,18 @@ regions / global buffers with the launch's tag, outputs read back).
 The bound every comparison uses is stated in ``s1/ref.py``: fp32 GEMM outputs within
 1e-6 of the largest output, norm / sigmoid / SiLU within 1e-6 relative, and every
 bf16 output the rounding of a value inside that tolerance.
+
+``QWEN38_TEST_TIMEOUT=1`` adds the launches that must stop: a down task's wait for a pair
+that never comes (``test_a_starved_down_task_stops_the_launch``). The guard stops them with
+a GPU page fault ON PURPOSE: the kernel log gets fault lines, and the driver has to tear the
+queue down. Alone, last, on a card nobody else needs.
 """
 
 import os
+import re
+import subprocess
 import sys
+import time
 
 import pytest
 import torch
@@ -83,7 +91,8 @@ def test_task_map(S, inject, tiles):
 def test_launch_placement(kind, R_):
     """The launch's sites: every site on one die, or the MoE site at the same slots of both,
     a CTA one task at most, the MoE site's down tasks on CTAs without an out_proj tile, and
-    the router's tiles on CTAs of one die without a task of the MoE site."""
+    the router's tiles on CTAs of one die without a task of the MoE site, which has down
+    tasks on that die (``stage_router``)."""
     from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
     from sgl_amd_mono.qwen38_flash_next.gfx1250.kernel import launch_place
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import mix as MX
@@ -104,7 +113,8 @@ def test_launch_placement(kind, R_):
     assert not down & out
     router = {LY.task_cta(k, at.router, "die") for k in range(LY.ROUTER_RG)}
     assert not router & (down | up)
-    assert len({LY.die_of(b) for b in router}) == 1
+    router_dies = {LY.die_of(b) for b in router}
+    assert len(router_dies) == 1 and router_dies <= {LY.die_of(b) for b in down}
 
 
 def test_down_tiles_boundary():
@@ -727,6 +737,129 @@ def test_oracle_graph_replay(name, site):
     print("\n".join(lines))
 
 
+# ---------------------------------------------------------------- a wait that nobody ends
+STARVE_S = 2.0  # the wait deadline of the starved launch
+
+
+def _down_written(host, tag):
+    """What the down tasks of site "a" published with ``tag``: pairs of [the partials of
+    branches 0 .. 2, tt, the combine gate]; the last two are the branch-3 tasks'."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    n = host.S * R.LOWRANK
+    mixd = host.region(K.LAYER, "a.mixd")[:, 1]
+    gate = host.region(K.LAYER, "a.injp")[H.GATE_SLOT * host.S * 4 :, 1]
+    part = mixd[: H.KS * n].view(-1, H.KS)[:, : H.KS - 1]
+    tt = mixd[H.TT_SLOT * n :][:n].view(host.S, -1)[:, : R.LOWRANK // 2]
+    return [int((t == tag).sum()) for t in (part, tt, gate[: host.S * 4])]
+
+
+def _down_all(S):
+    """``_down_written`` of a launch that is well."""
+    return [3 * S * 320, S * 160, S * 4]
+
+
+def _down_fed(S, deadline_s=20.0):
+    """The down tasks alone (``K.build_down``) with every pair there -> (host, launch, H)."""
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    host = H.MixHost(S, {"a": R.random_site(7)}, "mb", deadline_s=deadline_s)
+    launch = K.build_down(S)
+    h, _, _ = host.streams(31)
+    host.publish_streams(h)
+    host.run(launch)
+    assert host.error_words() == [0, 0, 0]
+    assert _down_written(host, host.tag()) == _down_all(S)
+    return host, launch, h
+
+
+@needs_gpu
+@pytest.mark.parametrize("S", [12, 16])
+def test_down_tasks_alone(S):
+    """The launch that the next test starves, with nothing missing."""
+    _down_fed(S)
+
+
+@needs_gpu
+@pytest.mark.skipif(
+    os.environ.get("QWEN38_TEST_TIMEOUT") != "1",
+    reason="stops a launch with a GPU page fault on purpose: QWEN38_TEST_TIMEOUT=1",
+)
+@pytest.mark.parametrize("S,region", [(12, "h2"), (16, "h2ssq")])
+def test_a_starved_down_task_stops_the_launch(S, region):
+    """RISK: ends in a GPU page fault (``guard.stop_launch``), see the top of this file.
+
+    One pair of the last row's branch 3 keeps the step before's tag: a pair of H, or a
+    sum-of-squares partial. Only ``_poll_wave`` of the branch-3 down tasks waits for it (the
+    up tasks, whose own waits would starve with them and stop the launch instead, are left
+    out), so the launch stops only if that wait gives up at the deadline. The fault injection
+    does not get there: a wait it stalls polls in another loop (``sync._spin_masked``)."""
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.mix import hn_folds
+
+    assert hn_folds(S, 1), "the down tasks no longer wait in _poll_wave"
+    out = subprocess.run(
+        ["timeout", "-k", "10", "240", sys.executable, "-m", __spec__.name, "starve", str(S), region],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+            "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",  # no core file of the VRAM
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )  # fmt: skip
+    print(out.stdout)
+    _check_starved(S, out.returncode, out.stdout)
+
+
+def _check_starved(S, code, out):
+    """The verdict on ``_starve``'s exit code and output."""
+    assert "READY" in out, "the child did not get to the starved launch"
+    seen = re.search(r"^WAITING \[(\d+), (\d+), (\d+)\]", out, re.M)
+    assert seen, "no look at the output while the launch waited"
+    # the other branches' tasks have published, those that miss the pair have not
+    assert [int(n) for n in seen.groups()] == [_down_all(S)[0], 0, 0]
+    assert "RETURNED" not in out, "the launch ran on without the pair"
+    assert code not in (0, 124, 137), f"exit {code}: it hung or left as if well"
+    stopped = re.search(r"^STOPPED (.*)", out, re.M)  # where HIP survives the fault
+    assert stopped is None or stopped[1] == "[2, 0, 0] [%d, 0, 0]" % _down_all(S)[0]
+    # the guard stores to the null page: a fault elsewhere is a real one
+    faults = re.findall(r"fault by GPU .* on address \(?(0x[0-9a-fA-F]+|nil)", out)
+    assert {int(a, 16) for a in faults if a != "nil"} <= {0}, faults
+
+
+def _starve(S, region):
+    """The child of the test above."""
+    from s1 import kernels as K
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    host, launch, h = _down_fed(S, STARVE_S)
+    host.next_step()
+    host.publish_streams(h)
+    row = (S - 1) * 4 + 3  # (the last row, branch 3): its last pair
+    n = {"h2": 1280, "h2ssq": LY.NPART}[region]
+    host.region(K.LAYER - 1, region)[row * n + n - 1, 1] = host.tag() - LY.LAUNCH_SLOTS
+    tag, look = host.tag(), torch.cuda.Stream()
+    torch.cuda.synchronize()
+    with torch.cuda.stream(look):  # (its memory is there before the launch, too)
+        assert _down_written(host, tag) == [0, 0, 0]
+    print("READY", flush=True)
+    host.run(launch, sync=False)
+    time.sleep(STARVE_S / 4)
+    with torch.cuda.stream(look):  # beside the launch, before its deadline
+        print("WAITING", _down_written(host, tag), flush=True)
+    torch.cuda.synchronize()
+    # HIP may let this return after a fault; no error word means that nothing stopped
+    err = host.error_words()
+    print("STOPPED" if any(err) else "RETURNED", err, _down_written(host, tag), flush=True)  # fmt: skip
+    sys.exit(3 if any(err) else 0)
+
+
 # ---------------------------------------------------------------- the chain, and its latency
 @needs_gpu
 @pytest.mark.parametrize("S", WIDTHS)
@@ -771,3 +904,11 @@ def test_site_latency(S):
     out = bench.measure(S, replays=24, copies=12, base_m=128, delay_ticks=300)
     print("LATENCY " + bench.fmt(out))
     assert 0 < out["m.x"] < 20.0, out
+
+
+if __name__ == "__main__":
+    from qwen38_gfx1250 import reference
+
+    reference.setup()  # what ``conftest.py`` does for a test process
+    assert sys.argv[1] == "starve"
+    _starve(int(sys.argv[2]), sys.argv[3])
